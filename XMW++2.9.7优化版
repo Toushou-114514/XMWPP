@@ -1,0 +1,3685 @@
+// ==UserScript==
+// @name         XMW++（V2.9.7优化版）
+// @namespace    https://github.com/Toushou-114514/XMWPP
+// @version      2.9.7
+// @description  小码王社区 · 多功能工具箱（性能优化版，功能与原版一一对应）
+// @author       Toushou
+// @match        https://world.xiaomawang.com/*
+// @icon         https://world.xiaomawang.com/favicon.ico
+// @license      MIT
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @updateURL    https://raw.githubusercontent.com/Toushou-114514/XMWPP/toushou/XMW++.user.js
+// @downloadURL  https://raw.githubusercontent.com/Toushou-114514/XMWPP/toushou/XMW++.user.js
+// ==/UserScript==
+
+/* ==================================================================
+ * 优化说明（v2.9.7，功能未删减）
+ * ------------------------------------------------------------------
+ * 1. 全局字体：原版每秒对全站每个元素写一次 inline font-family
+ *    （querySelectorAll('*') + setProperty + 1000ms 定时器），是切页/切标签
+ *    的主要卡顿源。现在只保留一条 `*{font-family:...!important}` 样式规则，
+ *    新增元素自动生效，定时器和逐元素写样式全部移除。
+ * 2. RGB 模式：原版 30ms 重写一次 <style> 文本（等于每 33ms 让浏览器重解析
+ *    样式表），并且对所有元素挂了 transition: color，每秒产生上万条过渡动画。
+ *    现在改为：一条规则 + CSS 变量，requestAnimationFrame 驱动（约 30fps），
+ *    去掉全局 transition，色相速度仍是 50°/s，视觉基本一致。
+ * 3. MutationObserver：原来 5 个观察器各自盯 documentElement/body 的整个子树，
+ *    每次 DOM 变动跑 5 份回调。现在合并为「1 个共享观察器 + 订阅表」，
+ *    站点元素清理 / SPA 路由检测共用一次回调。
+ * 4. 路由切换：劫持 history + URL 比对 + 250ms 去抖，切页后按需
+ *    「补应用」各功能（都做了幂等短路），不再无脑重跑整页扫描。
+ * 5. 用户ID / 签到 / 领取奖励：不再 `querySelectorAll('div,span,...')` 全页
+ *    读 textContent，改用文本节点 TreeWalker 精确命中，开销从 O(n) 降到
+ *    只与命中数量有关；已插入的 ID 卡片直接短路返回。
+ * 6. 壁纸 / 链接识别：扫描放 requestIdleCallback（空闲帧）里执行，页面隐藏
+ *    时暂停，恢复可见后再补一次。
+ * 7. 缩放：值未变化时不再重复写 body.style.zoom，避免无谓整页重排。
+ * 8. 「移除站点背景/页脚」改成 CSS 隐藏（v2.6 重点，也是 404 的真正根因）：
+ *    原版（以及早期优化版）用 el.remove() 把 .footer-container / .homeBGImage
+ *    从 DOM 里摘掉，但这些节点是 React 在管的。下一次 SPA 路由重渲染时，
+ *    React 会 insertBefore(新节点, 已不存在的兄弟节点)，抛
+ *      NotFoundError: insertBefore ... is not a child of this node
+ *    整页渲染失败，站点直接退回自己的 404 页，而且不会自愈，只能整页刷新。
+ *    现在只加一条 display:none 样式：视觉结果完全一样，DOM 不被破坏。
+ * 9. 404 兜底（不再无限刷新）：导航一开始就把 404 整块藏起来，404 出现后
+ *    观察 700ms，仍在才刷新；同一地址最多自动刷 2 次，之后给一个「重新加载」
+ *    小按钮，绝不无限刷、也不会刷完就永远卡在 404。
+ * 10. 修掉原版一个小 bug：弹窗开启时再点悬浮球，只删了 popup 没删遮罩，
+ *     遮罩会残留挡住页面。
+ * 11. 壁纸在个人主页失效（v2.7）：个人主页的全屏背景元素 .bgImg__1veTq
+ *     是从顶部导航栏下方（top≈64px）才开始铺的，旧判定要求 top<=8 紧贴顶部，
+ *     于是这类背景被直接跳过 → 壁纸只出现在图层里、被站点自己的背景盖住。
+ *     现在放宽为「宽度铺满 + 垂直覆盖到视口底部 + 起点不超过一个导航栏高度
+ *     （140px）」，个人主页 / 工作室主页等都能正常接管。
+ * 12. 换壁纸后悬浮球拖动/点击发涩（v2.8）：
+ *     a) 壁纸不再画在站点那块 1905x2805（首页 1905x5046）的大背景上，而是把它
+ *        做透明，图片由视口大小的 fixed 图层呈现。原来在超大元素上挂
+ *        background-attachment: fixed，任何元素移动/滚动都要整块重绘，
+ *        悬浮球一拖就卡。
+ *     b) 悬浮球拖拽改用 transform + requestAnimationFrame 合并帧，left/top
+ *        只在松手时写一次，拖动过程不触发布局；并加 will-change 走合成层。
+ *     c) 壁纸的「补应用」改成廉价存活检测：常态 0 次样式写入，不再每 300ms
+ *        重写 10 个 !important 属性、也不再反复做整页 getComputedStyle 扫描。
+ * 13. 点悬浮球开弹窗偏慢（v2.9）：
+ *     a) 遮罩层原来挂了 backdrop-filter: blur(4px)，深色模式的样式表里还有一条
+ *        带 !important 的同样声明。全屏模糊等于把整个视口当底图实时做高斯模糊，
+ *        壁纸 + RGB 模式下底图每帧都在变，模糊就得每帧重算：弹窗打开时首帧要等
+ *        一次全屏模糊，开完之后每一帧还在重新模糊。现在遮罩只保留 rgba 纯色
+ *        （视觉上依然是变暗，几乎看不出差别），全屏模糊彻底去掉。
+ *     b) 悬浮球按下时原来立刻打开 will-change/transform（每次普通点击都要新建
+ *        再销毁一个合成层，还会打断 hover 缩放）。现在按下只做一次 scale 反馈，
+ *        真的开始拖动（超过 8px 阈值）才切到合成层。
+ *     c) 弹窗/遮罩的插入本来会触发共享 MutationObserver，壁纸钩子 300ms 后又跑
+ *        一次补应用。现在「纯自家 UI 的 DOM 变动」直接跳过，不再连带重扫。
+ * 14. 松手后悬浮球「从别处飞过来」（v2.9.1）：
+ *     v2.8 在松手那一刻的同一帧里，既清掉了拖动位移用的 transform，又把
+ *     transition 装回 0.2s。浏览器判断「是否要过渡」用的是改动生效那一帧的
+ *     transition 值，于是这次位移被当成一次过渡的起点：
+ *       left/top 已经跳到终点，transform 还停在拖动偏移上
+ *       → 视觉位置 = 终点 + 偏移（看到球出现在别处），再过渡回 0 落定
+ *     看起来就像“松手后球从别的地方飞回来”。
+ *     现在：松手的这一帧保持 transition:none，让 left/top 和 transform 一次性
+ *     落定（两帧之后才把过渡装回去，此时当前值已是终点，不会再补动画），
+ *     hover 缩放动画照旧。另外松手落点直接取事件的真实坐标，不再用上一帧
+ *     缓存值，落点误差也一并去掉。
+ * 15. 换壁纸后滚轮卡、点悬浮球卡（v2.9.2）：
+ *     壁纸层是 position:fixed + z-index:-1 的整屏大图，但之前没有自己的合成层，
+ *     它和「滚动中的内容」待在同一个绘制层里。于是：
+ *       · 滚动一帧 / 页面任何一个元素重绘，都要把这整屏照片重新光栅化
+ *         （1280x960 就约 1.2MP 的缩放重采样），弱显卡、核显直接掉到 20~30fps；
+ *       · 点悬浮球开弹窗，弹窗落地那一帧同样要把整屏壁纸重画一遍，
+ *         表现为「点了之后要等一下才出来」。
+ *     两个现象其实是同一个开销。现在给壁纸层加 will-change:transform +
+ *     translateZ(0) + contain:strict + backface-visibility:hidden，把它固定成
+ *     独立合成层：滚动时只有内容层在合成，壁纸纹理只上传一次、不再逐帧光栅化。
+ *     另外把弹窗投影从 60px 收到 40px，减少弹窗落地时的新增绘制面积。
+ *     还有一个连带的隐蔽问题：旧逻辑判断壁纸样式表「是否还在 head 末尾」，
+ *     站点每往 head 插一个新 <style>/<link>（懒加载、埋点都这么干），就把整张
+ *     壁纸样式表删掉重建一次 —— 全站样式重算 + 整屏重绘，滚动时表现为周期性
+ *     大卡。现在改为只在「表丢了 / 内容被改坏」时才重建。
+ * 16. 悬浮球闲置自动收起（v2.9.3，新功能）：
+ *     一段时间内没有和悬浮球交互，它就滑到「更近的那一侧」屏幕边缘，
+ *     只留四分之一（13px）在视口内；点露出的那一小块、或者直接拖动，
+ *     立刻回到原位（复位那一下不会顺带弹出工具箱，避免误触）。
+ *     收起时长在「界面UI → 悬浮球自动收起」里改：关闭 / 2~180 秒，
+ *     默认 5 秒，存进 xmwpp_v2_settings 的 autoHideSec（0 = 不收起）。
+ *     实现上没有常驻定时器：从「交互结束」起一次性 setTimeout 计时；
+ *     收起只改 left（球是单个 fixed 元素，位移过渡的代价可忽略）；
+ *     右侧贴边按 documentElement.clientWidth 算，避开浏览器滚动条，
+ *     保证露出的那一小块不会被滚动条盖住、点得到。
+ * 17. 补齐原版功能（v2.9.4）：优化过程中漏掉的两项按原版行为补回，不是新造
+ *     a) 液态玻璃（原版 3.4b，之前整段缺失）：
+ *        卡片换成「半透明 + 镜面反光 + 高光厚边 + 轻微折射」的玻璃质感；
+ *        刻意不做 backdrop-filter: blur（那是磨砂玻璃，且每个元素都多一层实时合成必卡），
+ *        折射用 SVG feDisplacementMap 位移滤镜。选卡规则、上限、只挑最内层面板、
+ *        折射只挂视口内且封顶 20 个 —— 全部沿用原版，未做简化。
+ *        唯一改动：观察器不再单独开 MutationObserver，改用 v2.4 起的共享观察器
+ *        （glassDomHook），省一份子树监听；关闭时类名/样式表/SVG 滤镜全部清干净。
+ *     b) 404 自动刷新开关（原版 3.0b 的开关，之前没带过来）：
+ *        优化版是「导航时遮挡 404 + 停留 700ms 仍 404 就自动刷新（同址最多 2 次）」，
+ *        这个行为默认保持开启（autoReload404 默认 true，等于以前的表现）；
+ *        在「功能设置」里可以关掉：关掉后仍遮挡 404 闪现（不闪屏），但不再自动刷新，
+ *        只给一个「点这里重新加载」的按钮，交给用户自己决定。
+ *     c) 顺带补一个锚点类 html.xmwpp-dark-on：深色模式开/关时挂/摘，
+ *        供液态玻璃的「暗色玻璃」配色使用（选择器权重高于深色样式表，无需改原表）。
+ * 18. 深色增强（v2.9.5）：把原版 3.2 的「逐元素读 computedStyle 判定」补回来，
+ *     但做成可选开关（deepDark，默认关闭），而不是替换普通深色：
+ *     a) 普通深色仍是静态样式表，按类名/标签粗覆盖，零扫描零开销；
+ *     b) 打开「深色增强」后，才按亮度把「浅底 → 暗色面 / 深字 → 提亮 /
+ *        浅描边 → 压暗 / 纯文字链接 → 链接色」分别打标记类（只加不撤，避免自举闪烁），
+ *        未命中选择器的白色面板也能一起变暗，观感与本原版一致；
+ *     c) 关闭时观察器全部断开、标记与样式表清空，等于完全没装；
+ *     d) 标记类规则统一写成 html.dark-on body .mark（权重 0,2,2），
+ *        高于普通深色的单类规则、低于液态玻璃的暗色规则（0,3,1），
+ *        所以「玻璃 + 深色增强」同时开时仍然是玻璃的样子。
+ *     代价是首次全页 getComputedStyle + 后续 class 变动监听，属于「性能换观感」，
+ *     所以默认关闭，需要更彻底的暗色时在「界面UI → 深色增强」里打开。
+ * 19. 休眠半透明（v2.9.6）：悬浮球闲置自动收起（休眠）时透明度降到 50%，
+ *     点一下或拖一下就恢复 100%。收起/恢复共用同一条过渡曲线（opacity 0.3s ease），
+ *     按下时走「无过渡」路径，所以一按下立刻变回不透明，不会有「半透明跟手」的迟滞感。
+ * 20. 壁纸大图治理（v2.9.7）：从文件选图后不再把原始图片的 data URL 直接四处搬运，
+ *     之前那条链路是「大图一时间能生效，之后每一次交互都卡」：
+ *     a) 原图 data URL 被存进 localStorage（几十 MB 的图直接超配额，saveSettings
+ *        被 try/catch 吞掉 → 换了不生效、刷新还丢），现在先压缩：
+ *        最长边 ≤1920、目标 ≤1.8MB（PNG 保留透明，超了转 JPEG 并降质/降分辨率）；
+ *     b) 这份 data URL 曾经被塞进文本框 value 和弹窗 HTML（state.wallpaperUrl），
+ *        等于每开一次弹窗就解析一遍几 MB 文本；现在文本框只放一句「已就绪 xxxKB」；
+ *     c) 它还被拼进壁纸样式表文本，导致每次 DOM 变动后都要重新拼 + 读回几 MB 字符串
+ *        做比对（滚动发涩的元凶）；现在样式表是固定小字符串，壁纸内容走
+ *        CSS 变量 --xmwpp-wallpaper-img / --xmwpp-wallpaper-col + 图层内联属性；
+ *     d) saveSettings 失败时降级保存（丢掉壁纸字段而不是整份设置），并提示用户。
+ * ================================================================== */
+
+(function () {
+    'use strict';
+
+    // ============================================================
+    // 0. 性能基础设施
+    // ============================================================
+
+    // 空闲调度：把重扫描挪到浏览器空闲帧，不抢首屏 / 路由渲染
+    function idle(fn, timeout) {
+        timeout = timeout || 500;
+        if (typeof window.requestIdleCallback === 'function') {
+            return window.requestIdleCallback(fn, { timeout: timeout });
+        }
+        return setTimeout(fn, Math.min(timeout, 300));
+    }
+
+    // 共享 DOM 观察器 + 订阅表（替代原来的 5 个独立 MutationObserver）
+    const domHooks = new Set();
+    let sharedObserver = null;
+
+    function onDomChange(fn) {
+        domHooks.add(fn);
+    }
+    function offDomChange(fn) {
+        domHooks.delete(fn);
+    }
+    function startDomObserver() {
+        if (sharedObserver || !document.documentElement) return;
+        sharedObserver = new MutationObserver(function (mutations) {
+            for (const fn of domHooks) {
+                try { fn(mutations); } catch (e) {}
+            }
+        });
+        sharedObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
+
+    // ============================================================
+    // 1. 配置存储
+    // ============================================================
+
+    const STORAGE_KEY = 'xmwpp_v2_settings';
+
+    const defaultSettings = {
+        showUserId: true,
+        darkMode: false,
+        glassMode: false,        // 液态玻璃（原版 3.4b 补回）
+        deepDark: false,         // 深色增强：逐元素判定（原版 3.2 补回），默认关闭
+        autoSign: false,
+        autoClaimRewards: false,
+        rgbMode: false,
+        customWallpaper: false,
+        customFont: '',
+        wallpaperUrl: '',
+        autoLinkify: false,
+        autoReload404: true,     // 停留 404 时自动刷新（原版开关，默认保持开启）
+        floatPos: { x: null, y: null },
+        autoHideSec: 5,          // 悬浮球闲置自动收起（秒），0 = 不收起
+    };
+
+    let settings = { ...defaultSettings };
+    try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+            const parsed = JSON.parse(saved);
+            settings = { ...settings, ...parsed };
+        }
+    } catch (e) {}
+
+    let lastSaveOk = true;
+    function saveSettings() {
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+            lastSaveOk = true;
+            return true;
+        } catch (e) {
+            // 最常见的原因是壁纸 data URL 把 5MB 配额顶满了。
+            // 先保证其它设置别一起丢：退一步只去掉壁纸字段再存一次。
+            lastSaveOk = false;
+            try {
+                const slim = JSON.parse(JSON.stringify(settings));
+                slim.wallpaperUrl = '';
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+            } catch (e2) {}
+            console.warn('[XMW++] 设置保存失败（可能超出 localStorage 配额），已降级保存：', e);
+            return false;
+        }
+    }
+
+    // ============================================================
+    // 2. 工具函数
+    // ============================================================
+
+    function estimateRegisterTime(userId) {
+        if (!userId) return '未知';
+        const idNum = parseInt(userId);
+        if (isNaN(idNum)) return '未知';
+
+        const refPoints = [
+            { id: 100000, date: new Date(2020, 0, 1) },
+            { id: 500000, date: new Date(2021, 0, 1) },
+            { id: 1000000, date: new Date(2022, 0, 1) },
+            { id: 2000000, date: new Date(2023, 0, 1) },
+            { id: 3500000, date: new Date(2024, 0, 1) },
+            { id: 5000000, date: new Date(2025, 0, 1) },
+            { id: 7000000, date: new Date(2026, 0, 1) }
+        ];
+
+        if (idNum <= refPoints[0].id) return formatDate(refPoints[0].date);
+        if (idNum >= refPoints[refPoints.length - 1].id) return formatDate(refPoints[refPoints.length - 1].date);
+
+        for (let i = 0; i < refPoints.length - 1; i++) {
+            const p1 = refPoints[i];
+            const p2 = refPoints[i + 1];
+            if (idNum >= p1.id && idNum < p2.id) {
+                const ratio = (idNum - p1.id) / (p2.id - p1.id);
+                const estTime = new Date(p1.date.getTime() + (p2.date.getTime() - p1.date.getTime()) * ratio);
+                return formatDate(estTime);
+            }
+        }
+        return formatDate(refPoints[refPoints.length - 1].date);
+    }
+
+    function formatDate(date) {
+        return date.getFullYear() + '年' + String(date.getMonth() + 1).padStart(2, '0') + '月';
+    }
+
+    // 文本节点 TreeWalker：找「内容正好等于某个字符串」的最内层元素
+    // 比 querySelectorAll('div, span, ...') 再逐个读 textContent 便宜得多
+    function findElementByExactText(text, root) {
+        const target = root || document.body;
+        if (!target) return null;
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const v = node.nodeValue;
+                if (!v) return NodeFilter.FILTER_REJECT;
+                return v.trim() === text ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+            }
+        });
+        const node = walker.nextNode();
+        return node ? node.parentElement : null;
+    }
+
+    // 找「文本等于列表里任意一项」的可点击元素（跳过脚本自身弹窗）
+    function findClickableByTexts(texts) {
+        const target = document.body;
+        if (!target) return null;
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const v = node.nodeValue;
+                if (!v) return NodeFilter.FILTER_REJECT;
+                if (!v.trim()) return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        let n;
+        while ((n = walker.nextNode())) {
+            const t = n.nodeValue.trim();
+            for (let i = 0; i < texts.length; i++) {
+                const want = texts[i];
+                if (t === want || (want.length > 2 && t.includes(want))) {
+                    const el = n.parentElement;
+                    if (!el) continue;
+                    if (el.closest('.xmwpp-toolkit-popup, .xmwpp-toolkit-popup-overlay, .xmwpp-float-ball')) continue;
+                    return el;
+                }
+            }
+        }
+        return null;
+    }
+
+    // 同上，但返回所有命中元素（用于「领取奖励」这种一次可能有多处的场景）
+    function findAllClickableByTexts(texts) {
+        const out = [];
+        const target = document.body;
+        if (!target) return out;
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const v = node.nodeValue;
+                if (!v || !v.trim()) return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        let n;
+        while ((n = walker.nextNode())) {
+            const t = n.nodeValue.trim();
+            let hit = false;
+            for (let i = 0; i < texts.length; i++) {
+                const want = texts[i];
+                if (t === want || (want.length > 2 && t.includes(want))) { hit = true; break; }
+            }
+            if (!hit) continue;
+            const el = n.parentElement;
+            if (!el) continue;
+            if (el.closest('.xmwpp-toolkit-popup, .xmwpp-toolkit-popup-overlay, .xmwpp-float-ball')) continue;
+            if (out.indexOf(el) < 0) out.push(el);
+            if (out.length >= 20) break;   // 上限保护
+        }
+        return out;
+    }
+
+    // ============================================================
+    // 3. 功能实现
+    // ============================================================
+
+    // ---------- 3.0 站点元素清理 / 404 / SPA 路由（共用同一个观察器） ----------
+
+    // ---------- 站点背景 / 页脚：改成「CSS 隐藏」，绝不从 DOM 里删 ----------
+    //
+    // 这是「切页闪 404」的真正根因（原版也有）：
+    // 原版用 el.remove() 把站点的 .footer-container / .homeBGImage 从 DOM 摘掉，
+    // 而这些节点是 React 在管的。下一次 SPA 路由切换重渲染 Layout 时，
+    // React 会 insertBefore(新节点, 这个已不存在的兄弟节点)，
+    // 抛出 NotFoundError: insertBefore ... is not a child of this node，
+    // 页面渲染直接失败，站点就退回自己的 404 页（而且不会自愈，只能整页刷新）。
+    // 现在只加一条 display:none 的样式规则：视觉结果一样，DOM 不被破坏。
+    const XMWPP_HIDE_SELECTOR = [
+        '.homeBGImage__2Jspw', '[class*="homeBGImage__"]',   // 主页自带背景
+        '.footer-container__3UMss', '[class*="footer-container__"]'  // 页脚
+    ].join(',');
+    const XMWPP_HIDE_STYLE_ID = 'xmwpp-site-hide-style';
+
+    // ---------- 404 兜底：只在「确实 404」时刷新，且最多 2 次 ----------
+    //
+    // 根因修好后正常切页不会再 404；这里只是兜底：
+    //   1) 导航一开始就把 404 容器藏掉，任何时候都不会闪 404；
+    //   2) 404 出现后观察 700ms：消失了 → 什么都不做；
+    //   3) 仍在 → 刷新一次；同一地址最多自动刷 2 次，之后显示重试按钮，绝不无限刷。
+    const XMWPP_404_SELECTOR = '[class*="page404__"], [class*="page-bg404__"]';
+    const XMWPP_404_STATE_KEY = 'xmwpp_404_state';
+    const XMWPP_404_HOLD_MS = 700;        // 404 持续这么久才判定为卡住
+    const XMWPP_404_GUARD_MS = 6000;      // 导航后最多守卫这么久
+    const XMWPP_404_RELOAD_GAP = 4000;    // 两次自动刷新的最小间隔
+    const XMWPP_404_MAX_RELOADS = 2;      // 同一地址最多自动刷新次数
+    const XMWPP_404_GIVEUP_MS = 60000;    // 超过这个时间才重置计数
+
+    const XMWPP_404_GUARD_STYLE_ID = 'xmwpp-404-guard-style';
+    const XMWPP_404_GUARD_CLASS = 'xmwpp-404-guard';
+    const XMWPP_404_LOADING_CLASS = 'xmwpp-404-loading';
+
+    let lastUrl = location.href;
+    let routeSyncTimer = null;
+    let guard404Timer = null;
+    let poll404Timer = null;
+    let seen404At = 0;
+
+    function read404State() {
+        try {
+            const raw = sessionStorage.getItem(XMWPP_404_STATE_KEY);
+            const st = raw ? JSON.parse(raw) : null;
+            if (st && typeof st.count === 'number' && Date.now() - (st.ts || 0) < XMWPP_404_GIVEUP_MS) {
+                return st;
+            }
+        } catch (e) {}
+        return { url: location.href, count: 0, ts: 0 };
+    }
+
+    function write404State(st) {
+        try { sessionStorage.setItem(XMWPP_404_STATE_KEY, JSON.stringify(st)); } catch (e) {}
+    }
+
+    function ensureSiteHideStyle() {
+        if (document.getElementById(XMWPP_HIDE_STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = XMWPP_HIDE_STYLE_ID;
+        style.textContent = XMWPP_HIDE_SELECTOR
+            .split(',')
+            .map(s => s.trim() + ' { display: none !important; }')
+            .join('\n');
+        (document.head || document.documentElement).appendChild(style);
+        console.log('[XMW++] 站点背景/页脚已隐藏（CSS，不改动 DOM）');
+    }
+
+    function startRemovingSiteElements() {
+        ensureSiteHideStyle();
+    }
+
+    function is404Page() {
+        try {
+            return !!document.querySelector(XMWPP_404_SELECTOR);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function ensure404GuardStyle() {
+        if (document.getElementById(XMWPP_404_GUARD_STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = XMWPP_404_GUARD_STYLE_ID;
+        style.textContent = `
+            /* 导航过程中把站点的 404 内容整块藏起来 */
+            html.${XMWPP_404_GUARD_CLASS} [class*="page404__"],
+            html.${XMWPP_404_GUARD_CLASS} [class*="page-bg404__"] {
+                display: none !important;
+            }
+            /* 只在真检测到 404 时才显示的小转圈 */
+            html.${XMWPP_404_LOADING_CLASS}::after {
+                content: '';
+                position: fixed;
+                left: 50%;
+                top: 50%;
+                width: 28px;
+                height: 28px;
+                margin: -14px 0 0 -14px;
+                border: 3px solid rgba(124, 92, 255, 0.22);
+                border-top-color: #7c5cff;
+                border-radius: 50%;
+                animation: xmwpp-404-spin 0.8s linear infinite;
+                pointer-events: none;
+                z-index: 999990;
+            }
+            @keyframes xmwpp-404-spin {
+                to { transform: rotate(360deg); }
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function set404Loading(on) {
+        try { document.documentElement.classList.toggle(XMWPP_404_LOADING_CLASS, !!on); } catch (e) {}
+    }
+
+    // 结束守卫：撤掉遮挡 + 转圈 + 轮询
+    function end404Guard() {
+        if (poll404Timer) { clearInterval(poll404Timer); poll404Timer = null; }
+        if (guard404Timer) { clearTimeout(guard404Timer); guard404Timer = null; }
+        seen404At = 0;
+        set404Loading(false);
+        try { document.documentElement.classList.remove(XMWPP_404_GUARD_CLASS); } catch (e) {}
+    }
+
+    // 放弃自动刷新后给用户一个小按钮，别让人干看着 404
+    const XMWPP_RETRY_TIP_ID = 'xmwpp-404-retry-tip';
+    function show404RetryTip() {
+        if (document.getElementById(XMWPP_RETRY_TIP_ID)) return;
+        const tip = document.createElement('div');
+        tip.id = XMWPP_RETRY_TIP_ID;
+        tip.textContent = '页面路由异常 · 点这里重新加载';
+        tip.style.cssText = [
+            'position:fixed', 'left:50%', 'bottom:26px', 'transform:translateX(-50%)',
+            'z-index:999999', 'padding:10px 18px', 'border-radius:999px',
+            'background:rgba(24,26,32,.92)', 'color:#fff', 'font-size:14px',
+            'font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif',
+            'box-shadow:0 6px 20px rgba(0,0,0,.22)', 'cursor:pointer', 'user-select:none'
+        ].join(';');
+        tip.addEventListener('click', function () {
+            try { sessionStorage.removeItem(XMWPP_404_STATE_KEY); } catch (e) {}
+            location.reload();
+        });
+        document.body.appendChild(tip);
+    }
+
+    function maybeReload404() {
+        if (!settings.autoReload404) {          // 「404 自动刷新」被关掉：只提示，不刷
+            console.log('[XMW++] 404 自动刷新已关闭，改为提示手动重试');
+            show404RetryTip();
+            return false;
+        }
+        const st = read404State();
+        const now = Date.now();
+        if (st.url !== location.href) { st.url = location.href; st.count = 0; }
+        if (st.count >= XMWPP_404_MAX_RELOADS) {
+            console.log('[XMW++] 同一地址已自动刷新 ' + st.count + ' 次仍是 404，改为展示重试按钮');
+            show404RetryTip();
+            return false;
+        }
+        if (now - (st.ts || 0) < XMWPP_404_RELOAD_GAP) return false;
+
+        st.count += 1;
+        st.ts = now;
+        write404State(st);
+
+        console.log('[XMW++] 🔄 路由停留在 404 页面，自动刷新（第 ' + st.count + ' 次）');
+        location.reload();
+        return true;
+    }
+
+    // 导航后启动：先遮挡，再每 200ms 看一眼 404 还在不在
+    function start404Watch() {
+        ensure404GuardStyle();
+        if (poll404Timer) clearInterval(poll404Timer);
+        seen404At = 0;
+        set404Loading(false);
+        try { document.documentElement.classList.add(XMWPP_404_GUARD_CLASS); } catch (e) {}
+        if (guard404Timer) clearTimeout(guard404Timer);
+        guard404Timer = setTimeout(end404Guard, XMWPP_404_GUARD_MS);
+
+        poll404Timer = setInterval(() => {
+            if (document.hidden) return;
+            if (!document.documentElement.classList.contains(XMWPP_404_GUARD_CLASS)) {
+                clearInterval(poll404Timer);
+                poll404Timer = null;
+                return;
+            }
+            if (is404Page()) {
+                set404Loading(true);
+                if (!seen404At) seen404At = Date.now();
+                if (Date.now() - seen404At >= XMWPP_404_HOLD_MS) {
+                    if (maybeReload404()) {
+                        // 保持遮挡，直接等页面刷新，用户看不到 404
+                        clearInterval(poll404Timer);
+                        poll404Timer = null;
+                        return;
+                    }
+                    // 不该再刷（同地址已刷过）→ 放开遮挡，显示站点自己的 404
+                    end404Guard();
+                }
+            } else {
+                if (seen404At) {
+                    // 404 出现过又消失 → 目标路由已经渲染出来了，收工
+                    seen404At = 0;
+                    end404Guard();
+                } else {
+                    set404Loading(false);
+                }
+            }
+        }, 200);
+    }
+
+    function watch404Page() {
+        ensure404GuardStyle();
+        console.log('[XMW++] 404 过渡态保护已启用');
+    }
+
+    // SPA 路由：URL 变化就遮挡 + 去抖同步一次
+    function handleUrlChange() {
+        lastUrl = location.href;
+        const tip = document.getElementById(XMWPP_RETRY_TIP_ID);
+        if (tip) tip.remove();          // 新路由能走了，收起重试提示
+        start404Watch();
+        scheduleRouteSync();
+    }
+
+    function routeHook() {
+        if (location.href === lastUrl) return;
+        handleUrlChange();
+    }
+
+    function scheduleRouteSync() {
+        if (routeSyncTimer) return;
+        routeSyncTimer = setTimeout(() => {
+            routeSyncTimer = null;
+            syncAfterRoute();
+        }, 250);
+    }
+
+    // 劫持 history：点击标签页的瞬间就知道「开始导航了」，
+    // 比等 DOM 变动再比对 URL 快一步，404 还没插进来遮挡就已经就位
+    function installHistoryHooks() {
+        try {
+            ['pushState', 'replaceState'].forEach(function (name) {
+                const orig = history[name];
+                if (typeof orig !== 'function') return;
+                history[name] = function () {
+                    const before = location.href;
+                    const ret = orig.apply(this, arguments);
+                    if (location.href !== before) handleUrlChange();
+                    return ret;
+                };
+            });
+        } catch (e) {}
+        window.addEventListener('popstate', function () {
+            if (location.href !== lastUrl) handleUrlChange();
+        });
+        window.addEventListener('hashchange', function () {
+            if (location.href !== lastUrl) handleUrlChange();
+        });
+    }
+
+    // ---------- 3.1 用户ID ----------
+
+    function displayUserId() {
+        if (!settings.showUserId) return;
+
+        const match = window.location.href.match(/\/person\/project\/all\/(\d+)/);
+        if (!match) return;
+        const userId = match[1];
+
+        // 快速短路：两块内容都已插好、还在 DOM 里、且内容就是当前用户
+        const existingId = document.querySelector('.xmwpp-user-id');
+        const existingCard = document.querySelector('.xmwpp-card-info');
+        const idFresh = !!(existingId && existingId.isConnected && existingId.textContent.trim() === '#' + userId);
+        const cardFresh = !!(existingCard && existingCard.isConnected && existingCard.textContent.includes(userId));
+        if (idFresh && cardFresh) return;
+
+        let username = null;
+        const selectors = [
+            '[class*="user-info-card__NickName-sc-"]',
+            '[class*="NickName-sc-"]',
+            '.nickname',
+            '[class*="nickname__"]'
+        ];
+        for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el && el.textContent.trim()) {
+                username = el;
+                break;
+            }
+        }
+        if (!username) return;
+
+        if (existingId && existingId.isConnected) {
+            // 同页切换到别的用户时，直接改文本，不做重建
+            if (!idFresh) existingId.textContent = ' #' + userId;
+        } else {
+            if (existingId) existingId.remove();
+            const span = document.createElement('span');
+            span.className = 'xmwpp-user-id';
+            span.textContent = ' #' + userId;
+            Object.assign(span.style, {
+                fontSize: 'inherit !important',
+                fontWeight: 'normal !important',
+                color: '#000000 !important',
+                opacity: '0.7 !important',
+                marginLeft: '6px !important',
+                display: 'inline !important'
+            });
+            username.parentNode.insertBefore(span, username.nextSibling);
+        }
+
+        if (cardFresh) return;
+        if (existingCard) existingCard.remove();
+
+        // 找「个人名片」卡片：用文本节点定位，避免遍历全站 div
+        let card = null;
+        const header = findElementByExactText('个人名片');
+        if (header) {
+            let parent = header.parentElement;
+            while (parent) {
+                if (parent.getBoundingClientRect().height > 100) {
+                    card = parent;
+                    break;
+                }
+                parent = parent.parentElement;
+            }
+            if (!card) card = header.closest('div, section');
+        }
+
+        if (!card) {
+            // 兜底：找同时含「性别」「年龄」的卡片（只看含「性别」的少量文本节点）
+            const target = document.body;
+            if (target) {
+                const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, {
+                    acceptNode(node) {
+                        const v = node.nodeValue;
+                        if (!v || !v.includes('性别')) return NodeFilter.FILTER_REJECT;
+                        return NodeFilter.FILTER_ACCEPT;
+                    }
+                });
+                let node;
+                while ((node = walker.nextNode())) {
+                    let p = node.parentElement;
+                    for (let i = 0; i < 4 && p; i++) {
+                        if (p.textContent.includes('年龄')) {
+                            card = p.closest('div, section');
+                            break;
+                        }
+                        p = p.parentElement;
+                    }
+                    if (card) break;
+                }
+            }
+        }
+
+        if (card && !document.querySelector('.xmwpp-card-info')) {
+            const regTime = estimateRegisterTime(userId);
+            const infoBlock = document.createElement('div');
+            infoBlock.className = 'xmwpp-card-info';
+            Object.assign(infoBlock.style, {
+                marginTop: '12px',
+                padding: '8px 12px',
+                background: 'rgba(124,92,255,0.06)',
+                borderRadius: '8px',
+                border: '1px solid rgba(124,92,255,0.10)',
+                fontSize: '13px',
+                lineHeight: '1.6'
+            });
+            infoBlock.innerHTML = `
+                <div style="display:flex;gap:8px;color:#444;">
+                    <span style="opacity:0.5;">ID</span>
+                    <span style="font-weight:500;">用户ID</span>
+                    <span style="color:#000;font-weight:600;font-family:monospace;">${userId}</span>
+                </div>
+                <div style="display:flex;gap:8px;color:#444;margin-top:4px;font-size:12px;opacity:0.8;">
+                    <span style="opacity:0.5;">📅</span>
+                    <span style="font-weight:500;">注册时间</span>
+                    <span style="color:#000;font-weight:500;">${regTime}（估算）</span>
+                </div>
+            `;
+            card.appendChild(infoBlock);
+        }
+    }
+
+    function removeUserId() {
+        document.querySelectorAll('.xmwpp-user-id, .xmwpp-card-info').forEach(el => el.remove());
+    }
+
+    // ---------- 3.2 深色模式 ----------
+
+    const XMWPP_DARK_STYLE_ID = 'xmwpp-dark-mode';
+    const XMWPP_DARK_SCOPE_CLASS = 'xmwpp-dark-on';   // 供液态玻璃区分深浅配色用的锚点
+
+    // 幂等：已生效就不重建样式表（原来每次路由都 remove + append，白白触发重算）
+    function toggleDarkMode(enable) {
+        const oldStyle = document.getElementById(XMWPP_DARK_STYLE_ID);
+        if (!enable) {
+            if (oldStyle) oldStyle.remove();
+            try { document.documentElement.classList.remove(XMWPP_DARK_SCOPE_CLASS); } catch (e) {}
+            toggleDeepDark(false);       // 深色关了，深色增强跟着退场
+            return;
+        }
+        try { document.documentElement.classList.add(XMWPP_DARK_SCOPE_CLASS); } catch (e) {}
+        if (oldStyle) {
+            if (dmActive) dmScheduleScan(null);   // 路由切换：新页面 DOM 变了，补一次判定
+            return;
+        }
+
+        const style = document.createElement('style');
+        style.id = XMWPP_DARK_STYLE_ID;
+        style.textContent = `
+            html, body {
+                background: #0d0d0d !important;
+                color: #e0e0e0 !important;
+            }
+            div, section, article, header, footer, nav, aside, main,
+            .container, .wrapper, .content, .box, .card, .panel {
+                background-color: transparent !important;
+            }
+            [class*="work"], [class*="project"], [class*="card"],
+            [class*="item"], .comment, .comments {
+                background-color: #1a1a1a !important;
+                color: #e0e0e0 !important;
+            }
+            .xmwpp-toolkit-popup {
+                background-color: #1a1a1a !important;
+                backdrop-filter: none !important;
+                -webkit-backdrop-filter: none !important;
+                color: #e0e0e0 !important;
+                transition: all 0.3s ease !important;
+            }
+            .xmwpp-toolkit-popup div,
+            .xmwpp-toolkit-popup span,
+            .xmwpp-toolkit-popup p {
+                background-color: transparent !important;
+                backdrop-filter: none !important;
+                -webkit-backdrop-filter: none !important;
+                color: #e0e0e0 !important;
+            }
+            .xmwpp-toolkit-popup div[style*="background:"] {
+                background: transparent !important;
+            }
+            .xmwpp-toolkit-popup [style*="color:#333"] {
+                color: #e0e0e0 !important;
+            }
+            .xmwpp-toolkit-popup hr {
+                border-color: #333 !important;
+            }
+            .xmwpp-toolkit-popup span[style*="color:#333"] {
+                color: #e0e0e0 !important;
+            }
+            .xmwpp-toolkit-popup-overlay {
+                background: rgba(0,0,0,0.5) !important;
+            }
+            input, textarea, select {
+                background-color: #2a2a2a !important;
+                color: #e0e0e0 !important;
+                border-color: #444 !important;
+            }
+            button, .btn {
+                background-color: #2a2a2a !important;
+                color: #e0e0e0 !important;
+                border-color: #444 !important;
+            }
+            .header, .nav, .topbar, [class*="header"], [class*="nav"] {
+                background-color: #141414 !important;
+                color: #e0e0e0 !important;
+            }
+            .footer, [class*="footer"] {
+                background-color: #141414 !important;
+                color: #888 !important;
+            }
+            p, span, div, li, a, .text, .desc, .name, .content {
+                color: #e0e0e0 !important;
+            }
+            a, .link { color: #6ea8fe !important; }
+            a:hover, .link:hover { color: #90caf9 !important; }
+            hr, .divider { border-color: #333 !important; }
+            ::-webkit-scrollbar { width: 8px !important; background: #1a1a1a !important; }
+            ::-webkit-scrollbar-thumb { background: #3a3a3a !important; border-radius: 4px !important; }
+            * { scrollbar-color: #3a3a3a #1a1a1a !important; }
+        `;
+        document.head.appendChild(style);
+
+        // 深色模式里的 p/span/div 规则和 RGB 是同一权重，顺序决定谁生效；
+        // 把 RGB 样式挪回队尾，避免「先开 RGB 再开深色」时颜色被压回去
+        const rgbStyleNow = document.getElementById(XMWPP_RGB_STYLE_ID);
+        if (rgbStyleNow && rgbStyleNow.nextElementSibling) {
+            document.head.appendChild(rgbStyleNow);
+        }
+
+        console.log('[XMW++] 深色模式已启用');
+    }
+
+    // ---------- 3.2b 深色增强（原版「逐元素判定」补回，可选开关） ----------
+    //
+    // 普通深色是一条静态样式表，靠选择器粗覆盖：没被选择器命中的浅底面板会留在白色，
+    // 白底 + 已被提亮的浅字 = 看不清。原版的做法是真的去读 computedStyle，
+    // 按亮度把「浅底 / 深字 / 浅描边 / 纯文字链接」分别打标记类，再由固定样式表统一映射。
+    // 现在把它原样补回来，但做成可选开关：
+    //   - 首次要遍历全页 getComputedStyle（大页面几百 ms），还要盯 class/style 被 React 冲掉，
+    //     属于「性能换观感」，默认关闭；
+    //   - 关闭时不注册任何观察器、不扫描，零开销。
+    const XMWPP_DM_STYLE_ID = 'xmwpp-dark-deep';
+    const XMWPP_DM_SURFACE_CLASS = 'xmwpp-dm-surface';
+    const XMWPP_DM_INK_CLASS = 'xmwpp-dm-ink';
+    const XMWPP_DM_BORDER_CLASS = 'xmwpp-dm-border';
+    const XMWPP_DM_LINK_CLASS = 'xmwpp-dm-link';
+    // 脚本自己的 UI 不参与判定（弹窗已有自己的深色样式，球也不需要变暗）
+    const XMWPP_DM_SKIP_SELECTOR = '.xmwpp-float-ball, .xmwpp-toolkit-popup, .xmwpp-toolkit-popup-overlay, #xmwpp-404-retry-tip';
+    const XMWPP_DM_SKIP_TAGS = {
+        SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, LINK: 1, META: 1, HEAD: 1, TITLE: 1,
+        IMG: 1, VIDEO: 1, AUDIO: 1, CANVAS: 1, SVG: 1, IFRAME: 1, OBJECT: 1, EMBED: 1,
+        BR: 1, HR: 1
+    };
+    const XMWPP_DM_LIGHT_THRESHOLD = 0.5;       // 背景亮度高于此值 → 视为浅底
+    const XMWPP_DM_DARK_TEXT_THRESHOLD = 0.45;  // 文字亮度低于此值 → 视为深字
+    const XMWPP_DM_MIN_RESCAN_INTERVAL = 500;   // 两次增量扫描最小间隔(ms)
+
+    let dmActive = false;
+    let dmObserver = null;                      // 只盯 class/style 被冲掉的情况
+    let dmScanTimer = null;
+    let dmScanQueued = false;
+    let dmPendingRoots = null;
+    let dmLastScan = 0;
+    let dmMarkedEls = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
+
+    // 感知亮度 0~1
+    function colorLuminance(c) {
+        return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+    }
+
+    // 只加标记、不撤标记：加了暗色面之后 computedStyle 会被我们自己的样式改暗，
+    // 若再按「当前样式」判断就会把标记撤掉，导致反复闪烁
+    function dmAddMark(el, cls) {
+        try {
+            if (!el.classList.contains(cls)) el.classList.add(cls);
+            if (dmMarkedEls) dmMarkedEls.add(el);
+        } catch (e) {}
+    }
+
+    function dmHasAnyMark(el) {
+        try {
+            return el.classList.contains(XMWPP_DM_SURFACE_CLASS) ||
+                   el.classList.contains(XMWPP_DM_INK_CLASS) ||
+                   el.classList.contains(XMWPP_DM_BORDER_CLASS) ||
+                   el.classList.contains(XMWPP_DM_LINK_CLASS);
+        } catch (e) { return false; }
+    }
+
+    // 依据当前计算样式给单个元素打标记（只加不撤，可反复调用且稳定）
+    function dmClassifyElement(el) {
+        if (!el || el.nodeType !== 1 || !el.classList) return;
+        // SVG 内部的 tagName 是小写，用大写表判断会漏，直接按命名空间跳过（图标不该被改色）
+        if (el.namespaceURI && el.namespaceURI.indexOf('svg') > -1) return;
+        if (XMWPP_DM_SKIP_TAGS[el.tagName]) return;
+        if (el === document.documentElement || el === document.body) return;
+        try {
+            if (el.closest(XMWPP_DM_SKIP_SELECTOR)) return;
+            if (el.closest('#xmwpp-wallpaper-layer, #xmwpp-glass-refract-svg')) return;
+        } catch (e) {}
+
+        let cs;
+        try { cs = window.getComputedStyle(el); } catch (e) { return; }
+        if (!cs) return;
+
+        // 隐藏元素不处理（注意：不能在这里撤销已有的标记）
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return;
+
+        const bg = parseCssColor(cs.backgroundColor);
+        const transparentBg = !bg || bg.a <= 0.5;
+
+        // 1) 浅色底 → 换成暗色面（保留背景图，避免破坏 Banner 等）
+        if (!transparentBg && colorLuminance(bg) > XMWPP_DM_LIGHT_THRESHOLD) {
+            dmAddMark(el, XMWPP_DM_SURFACE_CLASS);
+        }
+
+        // 2) 纯文字链接（锚点且自身无实底）→ 主题链接色
+        const isPlainLink = el.tagName === 'A' && transparentBg;
+        if (isPlainLink) dmAddMark(el, XMWPP_DM_LINK_CLASS);
+
+        // 3) 深色字 → 提亮（纯文字链接除外，交由链接规则）
+        const fg = parseCssColor(cs.color);
+        if (!isPlainLink && fg && fg.a > 0.1 && colorLuminance(fg) < XMWPP_DM_DARK_TEXT_THRESHOLD) {
+            dmAddMark(el, XMWPP_DM_INK_CLASS);
+        }
+
+        // 4) 浅色描边 → 压暗
+        if (cs.borderTopStyle !== 'none' || cs.borderRightStyle !== 'none' ||
+            cs.borderBottomStyle !== 'none' || cs.borderLeftStyle !== 'none') {
+            const sides = ['borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor'];
+            for (const side of sides) {
+                const bc = parseCssColor(cs[side]);
+                if (bc && bc.a > 0.5 && colorLuminance(bc) > 0.7) {
+                    dmAddMark(el, XMWPP_DM_BORDER_CLASS);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 扫描一棵子树（含根自身）
+    function dmClassifyTree(root) {
+        if (!root) return;
+        if (root.nodeType === 1) dmClassifyElement(root);
+        let nodes;
+        try { nodes = root.querySelectorAll ? root.querySelectorAll('*') : null; } catch (e) { return; }
+        if (!nodes) return;
+        for (const el of nodes) dmClassifyElement(el);
+    }
+
+    function dmStyleText() {
+        const scope = 'html.' + XMWPP_DARK_SCOPE_CLASS;
+        // 标记类规则统一写成 `${scope} body .mark`（权重 0,2,2）：
+        // 压过普通深色样式表里的单类/单标签规则，仍低于液态玻璃的暗色规则(0,3,1)，
+        // 所以「玻璃 + 深色增强」同时开时仍然是玻璃的样子
+        return `
+            /* 配色变量：想换主题只改这里（与原版 3.2 一致） */
+            ${scope} {
+                color-scheme: dark;
+                --xmwpp-dm-bg: #0f1115;
+                --xmwpp-dm-surface: #1a1e26;
+                --xmwpp-dm-control: #232833;
+                --xmwpp-dm-border: #2c313c;
+                --xmwpp-dm-text: #e6e8ec;
+                --xmwpp-dm-text-dim: #9aa3b2;
+                --xmwpp-dm-link: #6ea8fe;
+                --xmwpp-dm-link-hover: #90caf9;
+            }
+            /* 页面底色（壁纸接管背景时让出，避免两者互相覆盖） */
+            ${scope}:not(.xmwpp-wallpaper-on),
+            ${scope}:not(.xmwpp-wallpaper-on) body {
+                background-color: var(--xmwpp-dm-bg) !important;
+                background-image: none !important;
+            }
+            ${scope} body {
+                color: var(--xmwpp-dm-text);
+            }
+            /* 浅底元素 → 暗色面（只换底色，不动背景图） */
+            ${scope} body .${XMWPP_DM_SURFACE_CLASS} {
+                background-color: var(--xmwpp-dm-surface) !important;
+            }
+            /* 深色文字 → 提亮 */
+            ${scope} body .${XMWPP_DM_INK_CLASS} {
+                color: var(--xmwpp-dm-text) !important;
+            }
+            /* 纯文字链接 → 主题链接色（优先级高于提亮） */
+            ${scope} body .${XMWPP_DM_LINK_CLASS},
+            ${scope} body .${XMWPP_DM_LINK_CLASS}:visited {
+                color: var(--xmwpp-dm-link) !important;
+            }
+            ${scope} body .${XMWPP_DM_LINK_CLASS}:hover,
+            ${scope} body .${XMWPP_DM_LINK_CLASS}:active {
+                color: var(--xmwpp-dm-link-hover) !important;
+            }
+            /* 浅色描边 → 压暗 */
+            ${scope} body .${XMWPP_DM_BORDER_CLASS} {
+                border-color: var(--xmwpp-dm-border) !important;
+            }
+            /* 站点页头（类名带哈希后缀，用包含匹配；#header 是 header-inner 的 id） */
+            ${scope} [class*="header-inner__"],
+            ${scope} #header,
+            ${scope} [class*="common-header__"],
+            ${scope} [class*="fake-header__"],
+            ${scope} [class*="sticky-inner-wrapper"] {
+                background-color: var(--xmwpp-dm-surface) !important;
+                color: var(--xmwpp-dm-text) !important;
+            }
+            ${scope} [class*="header-inner__"] a,
+            ${scope} #header a,
+            ${scope} [class*="common-header__"] a,
+            ${scope} [class*="fake-header__"] a {
+                color: var(--xmwpp-dm-text) !important;
+            }
+            /* 表单控件 */
+            ${scope} input, ${scope} textarea, ${scope} select {
+                background-color: var(--xmwpp-dm-control) !important;
+                color: var(--xmwpp-dm-text) !important;
+                border-color: var(--xmwpp-dm-border) !important;
+            }
+            ${scope} input::placeholder, ${scope} textarea::placeholder {
+                color: var(--xmwpp-dm-text-dim) !important;
+            }
+            /* 滚动条 / 选区 */
+            ${scope} * { scrollbar-color: #3a3f4b var(--xmwpp-dm-bg); }
+            ${scope} ::-webkit-scrollbar { width: 8px; height: 8px; background: var(--xmwpp-dm-bg); }
+            ${scope} ::-webkit-scrollbar-thumb { background: #3a3f4b; border-radius: 4px; }
+            ${scope} ::selection { background: rgba(124,92,255,0.35); }
+            /* 本脚本工具弹窗跟随主题 */
+            ${scope} .xmwpp-toolkit-popup {
+                background-color: var(--xmwpp-dm-surface) !important;
+                color: var(--xmwpp-dm-text) !important;
+            }
+            ${scope} .xmwpp-toolkit-popup-overlay {
+                background: rgba(0,0,0,0.65) !important;
+            }
+        `;
+    }
+
+    function dmEnsureStyle() {
+        let style = document.getElementById(XMWPP_DM_STYLE_ID);
+        if (!style) {
+            style = document.createElement('style');
+            style.id = XMWPP_DM_STYLE_ID;
+            (document.head || document.documentElement).appendChild(style);
+        }
+        const css = dmStyleText();
+        if (style.textContent !== css) style.textContent = css;
+        return style;
+    }
+
+    function dmRemoveMarks() {
+        try {
+            const sel = '.' + XMWPP_DM_SURFACE_CLASS + ',.' + XMWPP_DM_INK_CLASS +
+                        ',.' + XMWPP_DM_BORDER_CLASS + ',.' + XMWPP_DM_LINK_CLASS;
+            document.querySelectorAll(sel).forEach(el => {
+                el.classList.remove(XMWPP_DM_SURFACE_CLASS);
+                el.classList.remove(XMWPP_DM_INK_CLASS);
+                el.classList.remove(XMWPP_DM_BORDER_CLASS);
+                el.classList.remove(XMWPP_DM_LINK_CLASS);
+            });
+        } catch (e) {}
+    }
+
+    // 增量扫描：合并一段时间内的 DOM 变动，带最小间隔
+    function dmScheduleScan(roots) {
+        if (!dmActive || !settings.darkMode) return;
+        if (roots) {
+            if (!dmPendingRoots) dmPendingRoots = [];
+            for (const r of roots) dmPendingRoots.push(r);
+        }
+        if (dmScanQueued) return;
+        dmScanQueued = true;
+
+        const wait = Math.max(0, XMWPP_DM_MIN_RESCAN_INTERVAL - (Date.now() - dmLastScan));
+        if (dmScanTimer) clearTimeout(dmScanTimer);
+        dmScanTimer = setTimeout(() => {
+            dmScanTimer = null;
+            dmScanQueued = false;
+            dmLastScan = Date.now();
+            const pending = dmPendingRoots;
+            dmPendingRoots = null;
+            if (!dmActive || !settings.darkMode) return;
+            try {
+                if (pending && pending.length) {
+                    for (const r of pending) if (r && r.isConnected) dmClassifyTree(r);
+                } else {
+                    dmClassifyTree(document.body);
+                }
+            } catch (e) {}
+        }, wait);
+    }
+
+    // 共享观察器钩子：新增节点补色（不再单独盯着 childList）
+    function dmDomHook(mutations) {
+        if (!dmActive) return;
+        const roots = [];
+        for (const m of mutations) {
+            if (m.type !== 'childList') continue;
+            for (const node of m.addedNodes) {
+                if (node.nodeType === 1) roots.push(node);
+            }
+        }
+        if (roots.length) dmScheduleScan(roots);
+    }
+
+    // React 重渲染会把 className 覆盖掉，冲掉我们的标记 → 只补「改过又变回无标记」的那些
+    function dmStartAttrObserver() {
+        if (dmObserver) return;
+        dmObserver = new MutationObserver(function (mutations) {
+            if (!dmActive) return;
+            const roots = [];
+            for (const m of mutations) {
+                if (m.type !== 'attributes') continue;
+                const t = m.target;
+                if (t && t.nodeType === 1 && dmMarkedEls && dmMarkedEls.has(t) && !dmHasAnyMark(t)) {
+                    roots.push(t);
+                }
+            }
+            if (roots.length) dmScheduleScan(roots);
+        });
+        try {
+            dmObserver.observe(document.documentElement, {
+                attributes: true,
+                attributeFilter: ['class', 'style'],
+                subtree: true
+            });
+        } catch (e) { dmObserver = null; }
+    }
+
+    function dmStopAll() {
+        if (dmObserver) { dmObserver.disconnect(); dmObserver = null; }
+        if (dmScanTimer) { clearTimeout(dmScanTimer); dmScanTimer = null; }
+        dmScanQueued = false;
+        dmPendingRoots = null;
+    }
+
+    function toggleDeepDark(enable) {
+        if (!enable) {
+            const wasOn = dmActive;
+            dmActive = false;
+            dmStopAll();
+            dmRemoveMarks();
+            if (typeof WeakSet !== 'undefined') dmMarkedEls = new WeakSet();
+            const style = document.getElementById(XMWPP_DM_STYLE_ID);
+            if (style) style.remove();
+            if (wasOn) console.log('[XMW++] 深色增强已关闭');
+            return;
+        }
+        if (!settings.darkMode) return;      // 深色没开就不扫，省得白跑一遍全页
+
+        dmActive = true;
+        dmEnsureStyle();
+        if (!document.body) return;
+
+        // 先全量扫一次，再挂观察器做增量（新增节点 / 标记被覆盖时补色）
+        dmRemoveMarks();
+        if (typeof WeakSet !== 'undefined') dmMarkedEls = new WeakSet();
+        dmClassifyTree(document.body);
+        dmLastScan = Date.now();
+        dmStartAttrObserver();
+        console.log('[XMW++] 深色增强已启用（逐元素判定）');
+    }
+
+    // ---------- 3.3 签到（检测到就点击，无每日限制） ----------
+
+    function doSign() {
+        console.log('[XMW++] 尝试签到...');
+
+        let signBtn = null;
+
+        // 1) 站点自己的签到容器
+        const selectors = ['[class*="sign"]', '[class*="checkin"]', '[class*="签到"]', '[class*="daily"]'];
+        for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el && (el.textContent.includes('签到') || el.textContent.includes('打卡') || el.textContent.includes('每日'))) {
+                signBtn = el;
+                break;
+            }
+        }
+
+        // 2) 文本定位（不再全页 querySelectorAll('button, a, span, div')）
+        if (!signBtn) {
+            signBtn = findClickableByTexts(['签到', '打卡', '每日签到']);
+        }
+
+        if (signBtn) {
+            signBtn.click();
+            console.log('[XMW++] ✅ 签到成功！');
+            return true;
+        }
+        console.log('[XMW++] ⚠️ 未找到签到按钮');
+        return false;
+    }
+
+    function autoSign() {
+        if (!settings.autoSign) return;
+        doSign();
+    }
+
+    // ---------- 3.4 RGB模式 ----------
+    //
+    // 原版：setInterval 30ms 改写 <style> 的 textContent，等于每帧重解析整张表，
+    // 再叠加 body * 的 transition: color，开销爆炸。
+    // 现在：一条用 CSS 变量的规则，rAF 驱动（约 30fps，50°/s 与原版一致），
+    //      页面隐藏时 rAF 自动暂停，回到前台再续上，切标签不再积压任务。
+
+    const XMWPP_RGB_STYLE_ID = 'xmwpp-rgb-mode';
+    let rgbEnabled = false;
+    let rgbFrame = null;
+    let rgbHue = 0;
+    let rgbLastTs = 0;
+    let rgbLastPaint = 0;
+
+    function rgbTick(ts) {
+        rgbFrame = null;
+        if (!rgbEnabled) return;
+
+        if (!rgbLastTs) {
+            rgbLastTs = ts;
+            rgbLastPaint = ts;
+        }
+        // 从后台切回来时 ts 会跳很远，钳制一下避免颜色突跳
+        const dt = Math.min(ts - rgbLastTs, 200);
+        rgbLastTs = ts;
+        rgbHue = (rgbHue + dt * 0.05) % 360;   // 50°/s
+
+        if (ts - rgbLastPaint >= 33 && !document.hidden) {
+            rgbLastPaint = ts;
+            document.documentElement.style.setProperty('--xmwpp-rgb-hue', rgbHue.toFixed(1));
+        }
+        rgbFrame = requestAnimationFrame(rgbTick);
+    }
+
+    function toggleRgbMode(enable) {
+        enable = !!enable;
+        let oldStyle = document.getElementById(XMWPP_RGB_STYLE_ID);
+
+        // 先停掉旧循环，避免叠加多个 rAF
+        if (rgbFrame) {
+            cancelAnimationFrame(rgbFrame);
+            rgbFrame = null;
+        }
+        rgbEnabled = false;
+
+        if (!enable) {
+            if (oldStyle) oldStyle.remove();
+            try { document.documentElement.style.removeProperty('--xmwpp-rgb-hue'); } catch (e) {}
+            rgbLastTs = 0;
+            console.log('[XMW++] RGB模式已关闭');
+            return;
+        }
+
+        // 重新启用时清掉可能残留的旧样式表，保证只有一份规则
+        if (oldStyle) {
+            oldStyle.remove();
+            oldStyle = null;
+        }
+
+        const style = document.createElement('style');
+        style.id = XMWPP_RGB_STYLE_ID;
+        style.textContent = `
+            body * {
+                color: hsl(var(--xmwpp-rgb-hue, 0), 80%, 55%) !important;
+            }
+            .xmwpp-toolkit-popup-overlay, .xmwpp-toolkit-popup-overlay * { color: inherit !important; }
+            .xmwpp-toolkit-popup button, .xmwpp-toolkit-popup button * { color: #fff !important; }
+            .xmwpp-toolkit-popup [style*="background:"] { color: #fff !important; }
+            .xmwpp-toolkit-popup [id*="toggle-"] { color: #fff !important; }
+            .xmwpp-toolkit-popup #xmwpp-manual-sign { color: #fff !important; }
+            .xmwpp-toolkit-popup #xmwpp-close-popup { color: #999 !important; }
+        `;
+        document.head.appendChild(style);
+
+        rgbEnabled = true;
+        rgbHue = 0;
+        rgbLastTs = 0;
+        rgbLastPaint = 0;
+        document.documentElement.style.setProperty('--xmwpp-rgb-hue', '0');
+        rgbFrame = requestAnimationFrame(rgbTick);
+        console.log('[XMW++] RGB模式已启用');
+    }
+
+    function ensureRgbMode() {
+        if (!settings.rgbMode) return;
+        if (document.getElementById(XMWPP_RGB_STYLE_ID) && rgbEnabled) {
+            // 循环意外中断（例如长时间后台）时补一次 rAF
+            if (!rgbFrame) {
+                rgbLastTs = 0;
+                rgbFrame = requestAnimationFrame(rgbTick);
+            }
+            return;
+        }
+        toggleRgbMode(true);
+    }
+
+    // ---------- 3.4b 液态玻璃（Liquid Glass） ----------
+    //
+    // 目标：把页面上大部分「卡片」换成苹果那套液态玻璃观感 —— 半透明 + 镜面反光 + 高光厚边 + 轻微折射。
+    // 关键：这是「玻璃」不是「毛玻璃」，所以**不做背景模糊**（不写 backdrop-filter: blur）；
+    //       折射用 SVG 位移滤镜（feDisplacementMap）实现，让透出来的画面稍微扭曲。
+    // 为什么不用模糊：
+    //   1) 模糊出来的是「磨砂玻璃」，观感不对；要的是能透出底色、有反光的液态玻璃；
+    //   2) blur 每挂一个就多一层实时合成，页面上一堆必定卡。
+    // 玻璃观感全靠 CSS 拼（零运行时开销），折射只给「进入视口」的少量卡片挂、且总量封顶。
+    // 观察器复用全局共享的那一个（onDomChange），不再单独开 MutationObserver。
+    const XMWPP_GLASS_STYLE_ID = 'xmwpp-glass-style';
+    const XMWPP_GLASS_SCOPE_CLASS = 'xmwpp-glass-on';           // 挂在 <html> 上的总开关
+    const XMWPP_GLASS_CLASS = 'xmwpp-glass';                    // 玻璃卡片标记
+    const XMWPP_GLASS_REFRACT_CLASS = 'xmwpp-glass-refract';     // 进入视口才加（折射/扭曲背景）
+    const XMWPP_GLASS_REFRACT_SVG_ID = 'xmwpp-glass-refract-svg';
+    const XMWPP_GLASS_REFRACT_FILTER_ID = 'xmwpp-glass-refract-filter';
+
+    const XMWPP_GLASS_MAX = 200;               // 玻璃化元素上限
+    const XMWPP_GLASS_MIN_W = 120;             // 卡片最小宽(px)
+    const XMWPP_GLASS_MIN_H = 40;              // 卡片最小高(px)
+    const XMWPP_GLASS_MIN_AREA = 9000;         // 卡片最小面积(px²)
+    const XMWPP_GLASS_VIEWPORT_RATIO = 0.7;    // 超过视口这个比例的元素不玻璃化（避免整页铺）
+    const XMWPP_GLASS_SCAN_INTERVAL = 600;     // 增量扫描最小间隔(ms)
+    const XMWPP_GLASS_REFRACT_MAX = 20;        // 同时做折射的元素上限（SVG 位移滤镜很贵，必须封顶）
+    const XMWPP_GLASS_REFRACT_SCALE = 50;      // 折射强度（越小越轻微）
+
+    // 不参与玻璃化的标签
+    const XMWPP_GLASS_SKIP_TAGS = {
+        SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, LINK: 1, META: 1, HEAD: 1, TITLE: 1,
+        IMG: 1, VIDEO: 1, AUDIO: 1, CANVAS: 1, SVG: 1, IFRAME: 1, OBJECT: 1, EMBED: 1,
+        INPUT: 1, TEXTAREA: 1, SELECT: 1, OPTION: 1, BR: 1, HR: 1
+    };
+
+    let glassScanTimer = null;
+    let glassScanQueued = false;
+    let glassPendingRoots = null;
+    let glassLastScan = 0;
+    let glassIO = null;                        // 只给「进入视口」的卡片挂折射
+    let glassRefractCount = 0;
+
+    // 解析 computedStyle 颜色字符串（rgba()+hex 兜底），只为判断「这个元素有没有底色」
+    function parseCssColor(str) {
+        if (!str) return null;
+        str = String(str).trim();
+        if (str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+        let m = str.match(/^rgba?\(([^)]+)\)$/i);
+        if (m) {
+            const p = m[1].split(/[,\s/]+/).filter(Boolean);
+            if (p.length < 3) return null;
+            const n = p.map(parseFloat);
+            return { r: n[0], g: n[1], b: n[2], a: p.length >= 4 ? n[3] : 1 };
+        }
+        m = str.match(/^#([0-9a-f]{3,8})$/i);
+        if (m) {
+            let h = m[1];
+            if (h.length === 3 || h.length === 4) h = h.split('').map(c => c + c).join('');
+            const num = parseInt(h.slice(0, 6), 16);
+            const a = h.length >= 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+            return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255, a };
+        }
+        return null;
+    }
+
+    function glassStyleText() {
+        const on = 'html.' + XMWPP_GLASS_SCOPE_CLASS;
+        const dark = 'html.' + XMWPP_GLASS_SCOPE_CLASS + '.' + XMWPP_DARK_SCOPE_CLASS;
+        return `
+            /* 液态玻璃：半透明 + 镜面反光 + 高光厚边（不做背景模糊，避免变成磨砂玻璃） */
+            ${on} .${XMWPP_GLASS_CLASS} {
+                background-color: rgba(255, 255, 255, 0.22) !important;
+                background-image:
+                    radial-gradient(140% 130% at 12% -20%,
+                        rgba(255, 255, 255, 0.60) 0%,
+                        rgba(255, 255, 255, 0.00) 55%),
+                    linear-gradient(135deg,
+                        rgba(255, 255, 255, 0.40) 0%,
+                        rgba(255, 255, 255, 0.06) 48%,
+                        rgba(255, 255, 255, 0.22) 100%) !important;
+                border-color: rgba(255, 255, 255, 0.60) !important;
+                box-shadow:
+                    0 8px 22px rgba(0, 0, 0, 0.14),
+                    inset 0 1px 1px rgba(255, 255, 255, 0.95),
+                    inset 0 -1px 1px rgba(255, 255, 255, 0.30),
+                    inset 0 0 0 1px rgba(255, 255, 255, 0.45) !important;
+            }
+            /* 深色模式：暗色玻璃（选择器权重更高，压过深色模式的卡片底色） */
+            ${dark} .${XMWPP_GLASS_CLASS} {
+                background-color: rgba(22, 26, 34, 0.30) !important;
+                background-image:
+                    radial-gradient(140% 130% at 12% -20%,
+                        rgba(255, 255, 255, 0.16) 0%,
+                        rgba(255, 255, 255, 0.00) 55%),
+                    linear-gradient(135deg,
+                        rgba(255, 255, 255, 0.10) 0%,
+                        rgba(255, 255, 255, 0.01) 48%,
+                        rgba(255, 255, 255, 0.06) 100%) !important;
+                border-color: rgba(255, 255, 255, 0.12) !important;
+                box-shadow:
+                    0 8px 22px rgba(0, 0, 0, 0.45),
+                    inset 0 1px 1px rgba(255, 255, 255, 0.18),
+                    inset 0 0 0 1px rgba(255, 255, 255, 0.10) !important;
+            }
+            /* 折射：把玻璃后面透出来的东西稍微扭曲（真正的「液态」感）。
+               只有进入视口的卡片才挂这个类、且总量封顶 —— SVG 位移滤镜很贵，不封顶必卡。 */
+            ${on} .${XMWPP_GLASS_REFRACT_CLASS} {
+                -webkit-backdrop-filter: url(#${XMWPP_GLASS_REFRACT_FILTER_ID});
+                backdrop-filter: url(#${XMWPP_GLASS_REFRACT_FILTER_ID});
+            }
+        `;
+    }
+
+    function ensureGlassStyle() {
+        if (document.getElementById(XMWPP_GLASS_STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = XMWPP_GLASS_STYLE_ID;
+        style.textContent = glassStyleText();
+        document.head.appendChild(style);
+    }
+
+    // 折射用的 SVG 位移滤镜：feTurbulence 生成噪声 → feDisplacementMap 把背景按噪声轻微位移，
+    // 于是玻璃后面透出来的画面就有了「稍微扭曲」的液态感。
+    function ensureGlassRefractFilter() {
+        if (document.getElementById(XMWPP_GLASS_REFRACT_SVG_ID)) return;
+        const wrap = document.createElement('div');
+        wrap.id = XMWPP_GLASS_REFRACT_SVG_ID;
+        wrap.setAttribute('aria-hidden', 'true');
+        wrap.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;pointer-events:none;z-index:-1;';
+        wrap.innerHTML =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0">' +
+              '<filter id="' + XMWPP_GLASS_REFRACT_FILTER_ID + '" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">' +
+                '<feTurbulence type="fractalNoise" baseFrequency="0.012 0.012" numOctaves="2" seed="17" result="noise"></feTurbulence>' +
+                '<feGaussianBlur in="noise" stdDeviation="2" result="softNoise"></feGaussianBlur>' +
+                '<feDisplacementMap in="SourceGraphic" in2="softNoise" scale="' + XMWPP_GLASS_REFRACT_SCALE + '" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>' +
+              '</filter>' +
+            '</svg>';
+        (document.body || document.documentElement).appendChild(wrap);
+    }
+
+    // 只在卡片进入视口时才挂折射类（并限总量），滚动出去立刻摘掉 —— 保证不卡
+    function ensureGlassIO() {
+        if (glassIO) return;
+        glassIO = new IntersectionObserver(entries => {
+            for (const e of entries) {
+                const el = e.target;
+                if (e.isIntersecting) {
+                    if (!el.classList.contains(XMWPP_GLASS_REFRACT_CLASS) &&
+                        glassRefractCount < XMWPP_GLASS_REFRACT_MAX) {
+                        el.classList.add(XMWPP_GLASS_REFRACT_CLASS);
+                        glassRefractCount++;
+                    }
+                } else if (el.classList.contains(XMWPP_GLASS_REFRACT_CLASS)) {
+                    el.classList.remove(XMWPP_GLASS_REFRACT_CLASS);
+                    glassRefractCount--;
+                }
+            }
+        }, { rootMargin: '0px' });
+    }
+
+    function resetGlassIO() {
+        if (glassIO) { glassIO.disconnect(); glassIO = null; }
+        glassRefractCount = 0;
+        try {
+            document.querySelectorAll('.' + XMWPP_GLASS_REFRACT_CLASS).forEach(el => {
+                el.classList.remove(XMWPP_GLASS_REFRACT_CLASS);
+            });
+        } catch (e) {}
+        ensureGlassIO();
+        try {
+            document.querySelectorAll('.' + XMWPP_GLASS_CLASS).forEach(el => glassIO.observe(el));
+        } catch (e) {}
+    }
+
+    function stopGlassIO() {
+        if (glassIO) { glassIO.disconnect(); glassIO = null; }
+        glassRefractCount = 0;
+    }
+
+    // 判断单个元素是否「像卡片」，够格才玻璃化
+    function isGlassCard(el, vpArea) {
+        if (!el || el.nodeType !== 1 || !el.classList) return false;
+        if (el.classList.contains(XMWPP_GLASS_CLASS)) return false;
+        if (XMWPP_GLASS_SKIP_TAGS[el.tagName]) return false;
+        if (el === document.documentElement || el === document.body) return false;
+        try {
+            if (el.ownerSVGElement) return false;
+            if (el.closest('.xmwpp-toolkit-popup, .xmwpp-toolkit-popup-overlay, .xmwpp-float-ball, #xmwpp-404-retry-tip')) return false;
+        } catch (e) {}
+
+        let cs;
+        try { cs = window.getComputedStyle(el); } catch (e) { return false; }
+        if (!cs) return false;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.1) return false;
+        // 固定/吸顶元素（导航栏等）不动，滚动时会反复重绘
+        if (cs.position === 'fixed' || cs.position === 'sticky') return false;
+
+        // 有背景图的卡片（缩略图等）不玻璃化，避免把图片糊掉
+        const hasBgImg = cs.backgroundImage && cs.backgroundImage !== 'none';
+        if (hasBgImg && cs.backgroundImage.indexOf('url(') !== -1) return false;
+
+        // 得有底色才算卡片
+        const bg = parseCssColor(cs.backgroundColor);
+        if (!bg || bg.a < 0.15) return false;
+
+        // 不要求圆角：卡片里的白色信息板常常是直角，正是它盖住外层导致「看着还是白的」
+        let r;
+        try { r = el.getBoundingClientRect(); } catch (e) { return false; }
+        const w = r.width, h = r.height;
+        if (w < XMWPP_GLASS_MIN_W || h < XMWPP_GLASS_MIN_H) return false;
+        const area = w * h;
+        if (area < XMWPP_GLASS_MIN_AREA) return false;
+        if (area > vpArea * XMWPP_GLASS_VIEWPORT_RATIO) return false;
+
+        return true;
+    }
+
+    function scanGlass(roots) {
+        if (!settings.glassMode || !document.body) return;
+        const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
+
+        const existing = document.querySelectorAll('.' + XMWPP_GLASS_CLASS).length;
+        let budget = XMWPP_GLASS_MAX - existing;
+        if (budget <= 0) return;      // 到上限就直接短路，后面的全页扫描一律不做
+
+        const scopes = (roots && roots.length) ? roots : [document.body];
+        const candidates = [];
+        for (const root of scopes) {
+            if (!root || root.nodeType !== 1 || !root.isConnected) continue;
+            if (root !== document.body && isGlassCard(root, vpArea)) candidates.push(root);
+            let list;
+            try { list = root.querySelectorAll('*'); } catch (e) { continue; }
+            for (const el of list) {
+                if (isGlassCard(el, vpArea)) candidates.push(el);
+            }
+        }
+        if (!candidates.length) return;
+
+        // 只保留「最内层」的面板：凡是包含了其它候选元素的都丢掉。
+        // 这样卡片里那层白色信息板会成为玻璃本体，而不是被外层挡在外面。
+        const picked = [];
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            let containsOther = false;
+            for (let j = 0; j < candidates.length; j++) {
+                const o = candidates[j];
+                if (o !== c && c.contains(o)) { containsOther = true; break; }
+            }
+            if (!containsOther) picked.push(c);
+        }
+
+        for (const el of picked) {
+            if (budget <= 0) break;
+            if (el.classList.contains(XMWPP_GLASS_CLASS)) continue;
+            el.classList.add(XMWPP_GLASS_CLASS);
+            if (glassIO) glassIO.observe(el);
+            budget--;
+        }
+    }
+
+    function scheduleGlassScan(roots) {
+        if (!settings.glassMode) return;
+        if (roots && roots.length) {
+            if (!glassPendingRoots) glassPendingRoots = [];
+            for (const r of roots) glassPendingRoots.push(r);
+        }
+        if (glassScanQueued) return;
+        glassScanQueued = true;
+
+        const wait = Math.max(0, XMWPP_GLASS_SCAN_INTERVAL - (Date.now() - glassLastScan));
+        if (glassScanTimer) clearTimeout(glassScanTimer);
+        glassScanTimer = setTimeout(() => {
+            glassScanTimer = null;
+            glassScanQueued = false;
+            glassLastScan = Date.now();
+            const pending = glassPendingRoots;
+            glassPendingRoots = null;
+            if (!settings.glassMode) return;
+            try { scanGlass(pending); } catch (e) {}
+        }, wait);
+    }
+
+    // 共享观察器的钩子：只取 childList 新增的节点（不再单独开一个 MutationObserver）
+    function glassDomHook(mutations) {
+        if (!settings.glassMode) return;
+        const roots = [];
+        for (const m of mutations) {
+            if (m.type !== 'childList') continue;
+            for (const node of m.addedNodes) {
+                if (node.nodeType === 1) roots.push(node);
+            }
+        }
+        if (roots.length) scheduleGlassScan(roots);
+    }
+
+    function stopGlassScan() {
+        if (glassScanTimer) { clearTimeout(glassScanTimer); glassScanTimer = null; }
+        glassScanQueued = false;
+        glassPendingRoots = null;
+    }
+
+    function toggleGlassMode(enable) {
+        if (!enable) {
+            const wasOn = document.documentElement.classList.contains(XMWPP_GLASS_SCOPE_CLASS);
+            stopGlassScan();
+            stopGlassIO();
+            try {
+                document.querySelectorAll('.' + XMWPP_GLASS_CLASS).forEach(el => {
+                    el.classList.remove(XMWPP_GLASS_CLASS);
+                    el.classList.remove(XMWPP_GLASS_REFRACT_CLASS);
+                });
+            } catch (e) {}
+            try { document.documentElement.classList.remove(XMWPP_GLASS_SCOPE_CLASS); } catch (e) {}
+            const svg = document.getElementById(XMWPP_GLASS_REFRACT_SVG_ID);
+            if (svg) svg.remove();
+            const style = document.getElementById(XMWPP_GLASS_STYLE_ID);
+            if (style) style.remove();
+            if (wasOn) console.log('[XMW++] 液态玻璃已关闭');
+            return;
+        }
+
+        ensureGlassStyle();
+        ensureGlassRefractFilter();
+        try { document.documentElement.classList.add(XMWPP_GLASS_SCOPE_CLASS); } catch (e) {}
+        if (!document.body) return;
+
+        resetGlassIO();
+        scanGlass(null);
+        glassLastScan = Date.now();
+        console.log('[XMW++] 液态玻璃已启用');
+    }
+
+    // ---------- 3.5 自定义网页壁纸（作用于本站所有页面） ----------
+    //
+    // 站点只在个人主页有背景容器（div.bgImg__1veTq），其它页面根本没有带 bgImg 类的元素；
+    // 而单纯铺在最底层的图层，会被站点某个全屏不透明元素挡在后面。
+    // 所以这里走「兜底层 + 就地接管」两条路：
+    //   1. 兜底层：body 第一个子节点，position:fixed + z-index:-1，
+    //      永远在页面所有卡片、文字下面，管不到的地方由它兜底；
+    //   2. 就地接管：把站点那个全屏背景元素找出来，直接把我们的壁纸涂在它身上。
+    //      它本来就夹在卡片下面，所以最终效果 = 壁纸在所有卡片下面，同时压住站点原背景。
+    const XMWPP_WALLPAPER_STYLE_ID = 'xmwpp-wallpaper-style';
+    const XMWPP_WALLPAPER_LAYER_ID = 'xmwpp-wallpaper-layer';
+    const XMWPP_WALLPAPER_SCOPE_CLASS = 'xmwpp-wallpaper-on';
+    const XMWPP_WALLPAPER_PROPS = [
+        'background-image', 'background-color', 'background-size',
+        'background-position', 'background-repeat', 'background-attachment'
+    ];
+    // 站点背景元素的原始内联样式，用于「恢复默认」时还原
+    const wallpaperOriginals = new WeakMap();
+    let wallpaperBackdrops = [];
+    let lastBackdropScan = 0;
+    let wallpaperHookOn = false;
+    let wallpaperQueued = false;
+    let currentWallpaper = '';
+    let currentWallpaperIsColor = false;
+    // 「已选好但还没点确定」的壁纸内容（可能是压缩后的 data URL），不放进任何 HTML/文本框
+    let pendingWallpaper = '';
+
+    function isColorValue(v) {
+        return typeof v === 'string' && /^#([0-9a-f]{3,8})$/i.test(v.trim());
+    }
+
+    // ---- 选图压缩（v2.9.7）----
+    // 直接把原图 data URL 到处搬有三个恶果：草稿文本框/弹窗 HTML 里几百 KB~几十 MB 文本、
+    // localStorage 直接超配额、CSS 变大后每次样式重建都卡。这里统一先压缩：
+    // 最长边 ≤1920，目标 ≤1.8MB；PNG 优先保留透明，超了转 JPEG 再降质/降分辨率。
+    const XMWPP_WALLPAPER_MAX_SIDE = 1920;
+    const XMWPP_WALLPAPER_MAX_BYTES = 1800000;
+
+    function compressImageFile(file) {
+        return new Promise(function (resolve, reject) {
+            if (!file) { reject(new Error('没有拿到文件')); return; }
+            const reader = new FileReader();
+            reader.onerror = function () { reject(new Error('文件读取失败')); };
+            reader.onload = function () {
+                const img = new Image();
+                img.onerror = function () { reject(new Error('图片解码失败（格式可能不支持）')); };
+                img.onload = function () {
+                    try {
+                        const w0 = img.naturalWidth || img.width;
+                        const h0 = img.naturalHeight || img.height;
+                        if (!w0 || !h0) { reject(new Error('图片尺寸异常')); return; }
+                        const scale = Math.min(1, XMWPP_WALLPAPER_MAX_SIDE / Math.max(w0, h0));
+                        const w = Math.max(1, Math.round(w0 * scale));
+                        const h = Math.max(1, Math.round(h0 * scale));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) { reject(new Error('画布不可用')); return; }
+                        ctx.drawImage(img, 0, 0, w, h);
+
+                        const isPng = /png/i.test(file.type || '');
+                        let dataUrl = isPng
+                            ? canvas.toDataURL('image/png')
+                            : canvas.toDataURL('image/jpeg', 0.9);
+                        if (dataUrl.length > XMWPP_WALLPAPER_MAX_BYTES) {
+                            dataUrl = canvas.toDataURL('image/jpeg', 0.85);   // 透明换体积
+                        }
+                        if (dataUrl.length > XMWPP_WALLPAPER_MAX_BYTES) {
+                            const c2 = document.createElement('canvas');
+                            c2.width = Math.max(1, Math.round(w * 0.75));
+                            c2.height = Math.max(1, Math.round(h * 0.75));
+                            const x2 = c2.getContext('2d');
+                            x2.drawImage(canvas, 0, 0, c2.width, c2.height);
+                            dataUrl = c2.toDataURL('image/jpeg', 0.7);
+                        }
+                        if (dataUrl.length > XMWPP_WALLPAPER_MAX_BYTES) {
+                            reject(new Error('图片压缩后仍然过大，换一张小一点的图试试'));
+                            return;
+                        }
+                        resolve({ dataUrl: dataUrl, w: w, h: h, bytes: dataUrl.length });
+                    } catch (e) { reject(e); }
+                };
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+        });
+    }
+
+    // 这份 CSS 必须是「固定小字符串」：壁纸内容（很可能是几百 KB 图片的 data URL）
+    // 只能通过 CSS 变量 / 图层内联属性传进去。
+    // 早期版本把 url("data:image/...") 直接拼进这份文本，于是每次 DOM 变动后
+    // ensureWallpaperApplied 都要重新拼一个几 MB 字符串、再把 style.textContent
+    // （又是几 MB）读出来比对 → 主线程被字符串占满，滚动和点悬浮球都发涩。
+    let wallpaperCssCache = '';
+    function xmwppWallpaperLayersCss() {
+        if (wallpaperCssCache) return wallpaperCssCache;
+        wallpaperCssCache = `
+            /* 兜底壁纸层：负 z-index，永远在页面所有卡片/文字下面 */
+            #${XMWPP_WALLPAPER_LAYER_ID} {
+                position: fixed !important;
+                top: 0 !important;
+                left: 0 !important;
+                right: 0 !important;
+                bottom: 0 !important;
+                width: 100% !important;
+                height: 100% !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: 0 !important;
+                display: block !important;
+                pointer-events: none !important;
+                z-index: -1 !important;
+                /* 关键：壁纸层单独成合成层。否则它跟滚动内容同处一个绘制层，
+                   滚动 / 开弹窗时每一帧都要把整屏大图重新光栅化一次 */
+                will-change: transform !important;
+                transform: translateZ(0) !important;
+                -webkit-backface-visibility: hidden !important;
+                backface-visibility: hidden !important;
+                contain: strict !important;
+                /* 壁纸内容走变量，样式表本身永远不变 */
+                background-image: var(--xmwpp-wallpaper-img, none) !important;
+                background-color: var(--xmwpp-wallpaper-col, transparent) !important;
+                background-size: cover !important;
+                background-position: center center !important;
+                background-repeat: no-repeat !important;
+            }
+            /* html / body 保持透明，壁纸才能从页面内容背后透出来 */
+            html.${XMWPP_WALLPAPER_SCOPE_CLASS},
+            html.${XMWPP_WALLPAPER_SCOPE_CLASS} body {
+                background-color: transparent !important;
+                background-image: none !important;
+            }
+        `;
+        return wallpaperCssCache;
+    }
+
+    function ensureWallpaperLayer() {
+        let layer = document.getElementById(XMWPP_WALLPAPER_LAYER_ID);
+        if (!layer) {
+            layer = document.createElement('div');
+            layer.id = XMWPP_WALLPAPER_LAYER_ID;
+            layer.setAttribute('aria-hidden', 'true');
+        }
+        try { document.documentElement.classList.add(XMWPP_WALLPAPER_SCOPE_CLASS); } catch (e) {}
+        // 挂在 body 第一个子节点：z-index:-1 的图层若父级建立了层叠上下文会失效
+        if (layer.parentNode !== document.body || document.body.firstChild !== layer) {
+            try { document.body.insertBefore(layer, document.body.firstChild); } catch (e) { return null; }
+        }
+        return layer;
+    }
+
+    // 样式表始终放到 head 末尾，保证优先级最高（不会被深色模式等后插入的样式盖掉）
+    function setWallpaperStyle(css) {
+        const old = document.getElementById(XMWPP_WALLPAPER_STYLE_ID);
+        if (old) old.remove();
+        if (!css) return;
+        const style = document.createElement('style');
+        style.id = XMWPP_WALLPAPER_STYLE_ID;
+        style.textContent = css;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    // 给兜底图层打内联样式，作为样式表被清掉时的兜底
+    function paintWallpaperLayer() {
+        const layer = ensureWallpaperLayer();
+        if (!layer) return 0;
+        try {
+            layer.style.setProperty('position', 'fixed', 'important');
+            layer.style.setProperty('top', '0', 'important');
+            layer.style.setProperty('left', '0', 'important');
+            layer.style.setProperty('width', '100vw', 'important');
+            layer.style.setProperty('height', '100vh', 'important');
+            layer.style.setProperty('pointer-events', 'none', 'important');
+            layer.style.setProperty('z-index', '-1', 'important');
+            // 与样式表保持一致：壁纸层必须是独立合成层，否则滚动/开弹窗会逐帧重绘整屏
+            layer.style.setProperty('will-change', 'transform', 'important');
+            layer.style.setProperty('transform', 'translateZ(0)', 'important');
+            layer.style.setProperty('backface-visibility', 'hidden', 'important');
+            layer.style.setProperty('contain', 'strict', 'important');
+            // 样式表读这两个变量（写一次，之后样式表永远是同一个固定字符串）
+            layer.style.setProperty('--xmwpp-wallpaper-img',
+                currentWallpaperIsColor ? 'none' : 'url("' + currentWallpaper + '")', 'important');
+            layer.style.setProperty('--xmwpp-wallpaper-col',
+                currentWallpaperIsColor ? currentWallpaper : 'transparent', 'important');
+            if (currentWallpaperIsColor) {
+                layer.style.setProperty('background-image', 'none', 'important');
+                layer.style.setProperty('background-color', currentWallpaper, 'important');
+            } else {
+                layer.style.setProperty('background-image', 'url("' + currentWallpaper + '")', 'important');
+                layer.style.setProperty('background-color', 'transparent', 'important');
+                layer.style.setProperty('background-size', 'cover', 'important');
+                layer.style.setProperty('background-position', 'center center', 'important');
+                layer.style.setProperty('background-repeat', 'no-repeat', 'important');
+            }
+        } catch (e) {}
+        return 1;
+    }
+
+    // ---------- 找出站点自己的全屏背景元素（就是挡住壁纸的那个） ----------
+
+    // 背景是否「不透明」：带 alpha 的底色或任意背景图都算
+    function hasOpaquePaint(cs) {
+        const bg = (cs.backgroundColor || '').replace(/\s/g, '');
+        let alpha = 0;
+        if (bg.indexOf('rgb(') === 0) {
+            alpha = 1;
+        } else if (bg.indexOf('rgba(') === 0) {
+            const v = bg.slice(5, -1).split(',');
+            alpha = v.length === 4 ? parseFloat(v[3]) : 1;
+        }
+        if (alpha > 0.5) return true;
+        return !!cs.backgroundImage && cs.backgroundImage !== 'none';
+    }
+
+    // 判定标准：铺满视口 + 底色不透明（或带背景图）+ 不是弹窗遮罩
+    //
+    // 注意「垂直起点」不能要求紧贴 top=0：个人主页这类页面，全屏背景元素
+    // （.bgImg__1veTq，1905x2805）是从顶部导航栏下方 top≈64px 才开始铺的，
+    // 早期版本用 r.top > 8 一刀切，直接把这类背景判掉，于是壁纸在个人主页失效。
+    // 现在只要宽度铺满、垂直覆盖到视口底部、起点不超过一个导航栏高度即可。
+    const XMWPP_BACKDROP_TOP_TOLERANCE = 140;
+    function isFullScreenBackdrop(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.id === XMWPP_WALLPAPER_LAYER_ID) return false;
+        if (el === document.body || el === document.documentElement) return false;
+        if (!el.classList) return false;
+        if (el.classList.contains('xmwpp-toolkit-popup') ||
+            el.classList.contains('xmwpp-toolkit-popup-overlay') ||
+            el.classList.contains('xmwpp-float-ball')) return false;
+        let cs;
+        try { cs = window.getComputedStyle(el); } catch (e) { return false; }
+        if (!cs) return false;
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        if (parseFloat(cs.opacity || '1') === 0) return false;
+        if (!hasOpaquePaint(cs)) return false;
+        const r = el.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (r.width < vw * 0.9) return false;               // 横向必须铺满
+        if (r.left > 8) return false;
+        if (r.height < vh * 0.9) return false;              // 纵向也要成片
+        if (r.top > XMWPP_BACKDROP_TOP_TOLERANCE) return false; // 允许从导航栏下方开始
+        if (r.bottom < vh * 0.9) return false;              // 但必须覆盖到视口底部
+        const z = parseInt(cs.zIndex, 10);
+        if (!isNaN(z) && z > 900) return false;   // 疑似弹窗/浮层遮罩，不碰
+        return true;
+    }
+
+    function collectBackdropCandidates() {
+        const out = [];
+        const push = el => { if (el && out.indexOf(el) < 0) out.push(el); };
+        if (!document.body) return out;
+
+        // 1) 命中测试：视口中心这一列上的所有元素（从最上层到最下层）
+        try {
+            const stack = document.elementsFromPoint(window.innerWidth / 2, window.innerHeight / 2) || [];
+            for (let i = stack.length - 1; i >= 0; i--) push(stack[i]);
+        } catch (e) {}
+
+        // 2) body 前两层的子元素
+        try {
+            let inspected = 0;
+            const scan = (parent, depth) => {
+                if (!parent || depth > 2 || inspected > 200) return;
+                for (const el of parent.children) {
+                    if (inspected++ > 200) return;
+                    push(el);
+                    if (depth < 2) scan(el, depth + 1);
+                }
+            };
+            scan(document.body, 0);
+        } catch (e) {}
+
+        // 3) 名字里带 bg / background / backdrop 的元素（pointer-events:none 也能捞到）
+        try {
+            const named = document.querySelectorAll(
+                '[class*="bg" i], [id*="bg" i], [class*="background" i], [id*="background" i],' +
+                '[class*="backdrop" i], [id*="backdrop" i]'
+            );
+            for (let i = 0; i < named.length && i < 400; i++) push(named[i]);
+        } catch (e) {}
+
+        return out;
+    }
+
+    function readBackdropStyle(el) {
+        const saved = {};
+        for (const prop of XMWPP_WALLPAPER_PROPS) {
+            saved[prop] = el.style.getPropertyValue(prop);
+            saved[prop + '!'] = el.style.getPropertyPriority(prop);
+        }
+        return saved;
+    }
+
+    function resetBackdrop(el) {
+        try { el.style.removeProperty('--xmwpp-bg'); } catch (e) {}
+        const saved = wallpaperOriginals.get(el);
+        if (!saved) return;
+        for (const prop of XMWPP_WALLPAPER_PROPS) {
+            try {
+                if (saved[prop]) el.style.setProperty(prop, saved[prop], saved[prop + '!'] || '');
+                else el.style.removeProperty(prop);
+            } catch (e) {}
+        }
+        wallpaperOriginals.delete(el);
+    }
+
+    // 「接管」站点背景元素 = 把它做透明，让下面那层 fixed 壁纸透出来
+    //
+    // 早先的实现是把壁纸直接画在这块站点背景上（background-image + cover +
+    // background-attachment: fixed）。个人主页的背景元素是 1905×2805（首页
+    // 甚至 1905×5000+），在这种超大元素上挂 fixed 背景，浏览器每次有元素移动、
+    // 缩放或滚动都得重绘整块区域 —— 悬浮球一拖就发涩、点击也迟钝。
+    // 现在只写两条属性把它变透明，真正的壁纸由视口大小的 fixed 图层呈现：
+    // 视觉完全一样，重绘量从「一张 1905×2805 的固定背景」降到「一个视口图层」。
+    const XMWPP_BG_MARK = '--xmwpp-bg';
+    function paintBackdrop(el) {
+        if (!wallpaperOriginals.has(el)) wallpaperOriginals.set(el, readBackdropStyle(el));
+        try {
+            if (el.style.getPropertyValue('background-image') !== 'none' ||
+                el.style.getPropertyValue('background-color') !== 'transparent') {
+                el.style.setProperty('background-image', 'none', 'important');
+                el.style.setProperty('background-color', 'transparent', 'important');
+            }
+            el.style.setProperty(XMWPP_BG_MARK, '1');   // 存活标记，供后面的廉价检测
+        } catch (e) {}
+    }
+
+    // 把壁纸涂到站点自己的全屏背景元素上（它本来就在卡片下面）
+    function paintSiteBackdrops() {
+        const next = collectBackdropCandidates().filter(isFullScreenBackdrop);
+        wallpaperBackdrops.forEach(el => { if (next.indexOf(el) < 0) resetBackdrop(el); });
+        wallpaperBackdrops = next;
+        next.forEach(paintBackdrop);
+        return next.length;
+    }
+
+    // 廉价存活检测：只在「元素没了 / 我们的标记被站点冲掉」时才重扫重涂。
+    // 常态是 0 次样式写入，DOM 频繁变动也不会反复触发整页 getComputedStyle 扫描。
+    function backdropsIntact() {
+        if (!wallpaperBackdrops.length) return false;
+        for (const el of wallpaperBackdrops) {
+            if (!el.isConnected) return false;
+            if (el.style.getPropertyValue(XMWPP_BG_MARK) !== '1') return false;
+            if (el.style.getPropertyValue('background-color') !== 'transparent') return false;
+        }
+        return true;
+    }
+
+    function refreshSiteBackdrops() {
+        if (backdropsIntact()) return wallpaperBackdrops.length;   // 绝大多数情况直接返回
+        const now = Date.now();
+        if (now - lastBackdropScan < 300) return wallpaperBackdrops.length;  // 重扫限流
+        lastBackdropScan = now;
+        return paintSiteBackdrops();
+    }
+
+    // 保证壁纸整体状态（样式表在末尾、图层在、站点背景已接管）
+    function ensureWallpaperApplied() {
+        if (!currentWallpaper) return;
+        const expectCss = xmwppWallpaperLayersCss();
+        const style = document.getElementById(XMWPP_WALLPAPER_STYLE_ID);
+        // 只在「样式表丢了 / 内容被改坏」时才重建。
+        // 原来的条件是 style !== head.lastElementChild —— 站点每往 head 插一个
+        // <style>/<link>（懒加载、埋点、A/B 都爱这么干），我们就会把整张壁纸样式表
+        // 删掉重建一次，等于全站样式重算 + 整屏重绘：滚动时看到的就是周期性大卡。
+        // 我们用的是 id / html.class 级别选择器，优先级比站点规则高，不依赖插入顺序。
+        if (!style || style.textContent !== expectCss) {
+            setWallpaperStyle(expectCss);
+        }
+        if (!document.documentElement.classList.contains(XMWPP_WALLPAPER_SCOPE_CLASS)) {
+            try { document.documentElement.classList.add(XMWPP_WALLPAPER_SCOPE_CLASS); } catch (e) {}
+        }
+        // 图层只在真的不见了才重建，避免每 300ms 重写 10 个 !important 属性
+        if (!document.getElementById(XMWPP_WALLPAPER_LAYER_ID)) paintWallpaperLayer();
+        refreshSiteBackdrops();
+    }
+
+    // 判断一次 DOM 变动是否「纯自家 UI」（悬浮球 / 弹窗 / 遮罩 / 404 提示条）
+    function isOwnNode(node) {
+        if (!node) return false;
+        const el = node.nodeType === 1 ? node : node.parentElement;
+        if (!el || !el.closest) return false;
+        return !!el.closest('.xmwpp-float-ball, .xmwpp-toolkit-popup, .xmwpp-toolkit-popup-overlay, #xmwpp-404-retry-tip');
+    }
+
+    function isOwnMutation(mutations) {
+        if (!mutations || !mutations.length) return false;
+        let touched = false;
+        for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            for (const n of m.addedNodes) {
+                if (!isOwnNode(n)) return false;
+                touched = true;
+            }
+            for (const n of m.removedNodes) {
+                if (!isOwnNode(n)) return false;
+                touched = true;
+            }
+        }
+        return touched;
+    }
+
+    // DOM 变动钩子（替代原版单独的 MutationObserver）
+    function wallpaperHook(mutations) {
+        // 开关弹窗这类「纯自家 UI 变动」不必再跑一次壁纸补应用
+        if (isOwnMutation(mutations)) return;
+        if (!currentWallpaper || wallpaperQueued || document.hidden) return;
+        wallpaperQueued = true;
+        setTimeout(() => {
+            wallpaperQueued = false;
+            if (!currentWallpaper) return;
+            ensureWallpaperApplied();
+        }, 300);
+    }
+
+    function startWallpaperObserver() {
+        if (wallpaperHookOn) return;
+        wallpaperHookOn = true;
+        onDomChange(wallpaperHook);
+    }
+
+    function stopWallpaperObserver() {
+        if (!wallpaperHookOn) return;
+        wallpaperHookOn = false;
+        wallpaperQueued = false;
+        offDomChange(wallpaperHook);
+    }
+
+    function clearWallpaper() {
+        stopWallpaperObserver();
+        wallpaperBackdrops.forEach(resetBackdrop);
+        wallpaperBackdrops = [];
+        const layer = document.getElementById(XMWPP_WALLPAPER_LAYER_ID);
+        if (layer) layer.remove();
+        setWallpaperStyle('');
+        try { document.documentElement.classList.remove(XMWPP_WALLPAPER_SCOPE_CLASS); } catch (e) {}
+        currentWallpaper = '';
+        currentWallpaperIsColor = false;
+    }
+
+    function applyWallpaper(url) {
+        const value = (url || '').trim();
+        if (!value) {
+            restoreDefaultWallpaper();
+            return;
+        }
+        currentWallpaper = value;
+        currentWallpaperIsColor = isColorValue(value);
+        setWallpaperStyle(xmwppWallpaperLayersCss());
+        paintWallpaperLayer();
+        lastBackdropScan = Date.now();
+        // 重扫放空闲帧，不阻塞当前这一帧（尤其是路由刚渲染完的时候）
+        idle(() => {
+            if (!currentWallpaper) return;
+            const n = paintSiteBackdrops();
+            // data URL 可能几百 KB，别整条打进控制台（控制台自己也会卡）
+            const shown = currentWallpaperIsColor
+                ? currentWallpaper
+                : (currentWallpaper.length > 160
+                    ? '(图片) data URL ' + Math.round(currentWallpaper.length / 1024) + 'KB'
+                    : '(图片) ' + currentWallpaper);
+            console.log('[XMW++] 全站壁纸已应用:', shown, '| 已接管站点背景元素 ' + n + ' 个');
+        }, 800);
+        startWallpaperObserver();
+    }
+
+    function restoreDefaultWallpaper() {
+        clearWallpaper();
+        settings.wallpaperUrl = '';
+        saveSettings();
+        console.log('[XMW++] 已恢复默认背景');
+    }
+
+    function toggleCustomWallpaper(enable) {
+        if (enable) {
+            if (settings.wallpaperUrl) applyWallpaper(settings.wallpaperUrl);
+        } else {
+            restoreDefaultWallpaper();
+        }
+    }
+
+    // 路由 / 回到前台时补一次壁纸（去抖，避免连续重扫）
+    function scheduleWallpaperRefresh() {
+        if (!currentWallpaper || wallpaperQueued) return;
+        wallpaperQueued = true;
+        setTimeout(() => {
+            wallpaperQueued = false;
+            if (!currentWallpaper) return;
+            ensureWallpaperApplied();
+        }, 300);
+    }
+
+    // ---------- 3.6 全局字体 ----------
+    //
+    // 原版：setInterval 1000ms 对全站所有元素 setProperty('font-family')，
+    //       即每秒 N 次写内联样式 + N 次样式失效，切页时最卡的就是它。
+    // 现在：一条 `*{font-family: ... !important}` 规则即可覆盖所有元素（含后加的），
+    //       内联样式同样被 !important 规则压住，不需要逐元素写、不需要定时器。
+
+    let currentFontName = '';
+
+    function loadGoogleFontLink(fontName) {
+        const oldLink = document.getElementById('xmwpp-google-font-link');
+        if (oldLink) oldLink.remove();
+
+        if (!fontName || !fontName.trim()) return;
+
+        const formatted = fontName.trim().replace(/ /g, '+');
+        const link = document.createElement('link');
+        link.id = 'xmwpp-google-font-link';
+        link.rel = 'stylesheet';
+        link.href = `https://fonts.googleapis.com/css2?family=${formatted}:wght@400;500;600;700&display=swap`;
+        document.head.appendChild(link);
+        console.log('[XMW++] Google Font 链接已添加:', fontName);
+    }
+
+    function forceApplyFontToAllElements(fontName) {
+        if (!fontName || !fontName.trim()) return;
+
+        const fontFamily = `"${fontName.trim()}", "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif`;
+
+        let style = document.getElementById('xmwpp-font-style');
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'xmwpp-font-style';
+            document.head.appendChild(style);
+        }
+        const css = `
+            * {
+                font-family: ${fontFamily} !important;
+            }
+            html, body {
+                font-family: ${fontFamily} !important;
+            }
+            [style*="font-family"] {
+                font-family: ${fontFamily} !important;
+            }
+        `;
+        if (style.textContent !== css) style.textContent = css;
+    }
+
+    function startFontPersistence(fontName) {
+        if (!fontName || !fontName.trim()) return;
+        loadGoogleFontLink(fontName);
+        setTimeout(() => forceApplyFontToAllElements(fontName), 100);
+        currentFontName = fontName.trim();
+        console.log('[XMW++] 字体已强制应用到所有元素:', fontName);
+    }
+
+    function stopFontPersistence() {
+        currentFontName = '';
+        const style = document.getElementById('xmwpp-font-style');
+        if (style) style.remove();
+        const link = document.getElementById('xmwpp-google-font-link');
+        if (link) link.remove();
+        console.log('[XMW++] 已停止字体强制应用');
+    }
+
+    function toggleCustomFont(fontName) {
+        if (fontName && fontName.trim()) {
+            stopFontPersistence();
+            settings.customFont = fontName.trim();
+            saveSettings();
+            startFontPersistence(fontName.trim());
+        } else {
+            stopFontPersistence();
+            settings.customFont = '';
+            saveSettings();
+            console.log('[XMW++] 已恢复默认字体');
+        }
+    }
+
+    // 路由后补应用（幂等短路，不再重跑整套逻辑）
+    function ensureFont() {
+        if (!settings.customFont) return;
+        if (currentFontName === settings.customFont && document.getElementById('xmwpp-font-style')) return;
+        startFontPersistence(settings.customFont);
+    }
+
+    // ---------- 3.7 网页缩放控制 ----------
+
+    let appliedZoom = null;
+
+    function getSavedZoom() {
+        try {
+            const saved = localStorage.getItem('xmwpp_zoom_level');
+            if (saved) {
+                const val = parseInt(saved);
+                if (!isNaN(val) && val >= 30 && val <= 200) return val;
+            }
+        } catch(e) {}
+        return 100;
+    }
+
+    function applyZoomToPage(val) {
+        if (!document.body) return;
+        // 100% 直接清掉内联 zoom，少一层整页缩放上下文
+        document.body.style.zoom = val === 100 ? '' : String(val / 100);
+    }
+
+    function initZoom() {
+        const zoom = getSavedZoom();
+        if (zoom === appliedZoom) return;   // 值没变就不碰布局
+        appliedZoom = zoom;
+        applyZoomToPage(zoom);
+        console.log('[XMW++] 缩放已应用:', zoom + '%');
+    }
+
+    // ---------- 3.8 自动领取奖励 ----------
+
+    function autoClaimRewards() {
+        if (!settings.autoClaimRewards) return false;
+        console.log('[XMW++] 尝试领取奖励...');
+
+        let claimed = 0;
+
+        const claimSelectors = [
+            '[class*="claim"]',
+            '[class*="receive"]',
+            '[class*="领取"]',
+            '[class*="reward"]'
+        ];
+
+        for (const sel of claimSelectors) {
+            document.querySelectorAll(sel).forEach(el => {
+                const text = el.textContent.trim();
+                if (text.includes('领取') && !text.includes('已领取') && !text.includes('已领完')) {
+                    try {
+                        el.click();
+                        claimed++;
+                        console.log('[XMW++] 领取了一个奖励');
+                    } catch(e) {}
+                }
+            });
+        }
+
+        if (claimed === 0) {
+            // 兜底：用文本定位，避免遍历全站 button/a/span/div 读 textContent
+            const targets = findAllClickableByTexts(['领取', '立即领取', '点击领取']);
+            for (const el of targets) {
+                if (el.offsetParent === null) continue;
+                try {
+                    el.click();
+                    claimed++;
+                    console.log('[XMW++] 领取了一个奖励');
+                } catch(e) {}
+            }
+        }
+
+        if (claimed > 0) {
+            console.log('[XMW++] ✅ 共领取了 ' + claimed + ' 个奖励');
+        } else {
+            console.log('[XMW++] 没有可领取的奖励');
+        }
+        return claimed > 0;
+    }
+
+    // ============================================================
+    // 3.9 自动识别文本链接（识别后变蓝，点击跳转）
+    // ============================================================
+
+    const XMWPP_LINK_COLOR = '#1677ff';
+
+    // 需要跳过的容器：脚本自身 UI、可编辑区、已有 <a>、代码/多媒体元素等
+    const XMWPP_LINK_SKIP_SELECTOR = [
+        '.xmwpp-toolkit-popup',
+        '.xmwpp-toolkit-popup-overlay',
+        '.xmwpp-float-ball',
+        '.xmwpp-user-id',
+        '.xmwpp-card-info',
+        'a', 'button', 'textarea', 'script', 'style', 'noscript',
+        'code', 'pre', 'kbd', 'samp',
+        '[contenteditable="true"]', '[contenteditable=""]',
+        'input', 'select', 'option', 'video', 'audio', 'canvas', 'svg', 'iframe'
+    ].join(',');
+
+    // 链接匹配：http(s)://… 、www.… 、裸域名(含常见 TLD) 、裸 IP
+    const XMWPP_URL_SOURCE = [
+        '\\bhttps?:\\/\\/[^\\s<>"\'`\\u3000-\\u303f\\uff00-\\uffef]+',
+        '\\bwww\\.[^\\s<>"\'`\\u3000-\\u303f\\uff00-\\uffef]+',
+        '\\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+(?:com|cn|net|org|edu|gov|io|me|tv|cc|xyz|top|vip|club|site|online|shop|store|app|dev|info|biz|pro|fun|icu|ren|wang|xin|live|link|work|space|tech|art|design|studio|group|team|news|blog|wiki|zone|mobi|asia|co|la|so|gs|li|gd|im|us|uk|jp|kr|de|fr|ru|au|ca|br|in|it|es|nl|ch|se|no|fi|dk|pl|tw|hk|sg|my|th|vn|ph|id|cx|ly|to|am|fm|gg|gl|is|lt|lv|ee|pt|gr|cz|sk|hu|ro|bg|hr|si|rs|ua|by|kz|md|ge|ir|iq|sa|ae|il|tr|za|ng|ke|eg|ma|mx|ar|cl|pe|ve|ec|uy|py|bo|cr|pa|do|gt|sv|hn|ni|cu|pr)',
+        '\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{2,5})?'
+    ].join('|');
+
+    const XMWPP_URL_RE = new RegExp('(?:' + XMWPP_URL_SOURCE + ')(?::\\d{2,5})?(?:\\/[^\\s<>"\'`\\u3000-\\u303f\\uff00-\\uffef]*)?', 'gi');
+
+    // 句末标点 / 括号不算链接的一部分
+    const XMWPP_TRAILING_RE = /[.,;:!?，。；：！？、）)】」》"'”’\]]+$/;
+
+    function normalizeUrl(raw, base) {
+        const s = (raw || '').trim();
+        if (!s) return '';
+        if (/^https?:\/\//i.test(s)) return s;
+        if (/^\/\//.test(s)) return 'https:' + s;
+        if (/^www\./i.test(s)) return 'http://' + s;
+        if (/^(?:\d{1,3}\.){3}\d{1,3}/.test(s)) return 'http://' + s;
+        try {
+            return new URL(s, base || location.href).href;
+        } catch (e) {
+            return 'https://' + s;
+        }
+    }
+
+    // 判断父节点是否为纯文本容器（只含行内子元素才算）
+    function isTextContainer(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.classList && el.classList.contains('xmwpp-link')) return false;
+        for (const child of el.children) {
+            const tag = child.tagName;
+            if (tag === 'BR' || tag === 'SPAN' || tag === 'B' || tag === 'I' || tag === 'EM' ||
+                tag === 'STRONG' || tag === 'U' || tag === 'S' || tag === 'SMALL' ||
+                tag === 'SUB' || tag === 'SUP' || tag === 'FONT' || tag === 'MARK') {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // 收集页面中的纯文本节点，跳过脚本 UI 与已处理区域
+    function xmwppCollectTextNodes(root) {
+        const result = [];
+        const target = root || document.body;
+        if (!target) return result;
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const text = node.nodeValue;
+                if (!text || text.length < 4) return NodeFilter.FILTER_REJECT;
+                const parent = node.parentElement;
+                if (!parent) return NodeFilter.FILTER_REJECT;
+                if (parent.closest(XMWPP_LINK_SKIP_SELECTOR)) return NodeFilter.FILTER_REJECT;
+                if (!isTextContainer(parent)) return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        let n;
+        while ((n = walker.nextNode())) result.push(n);
+        return result;
+    }
+
+    // 把一段文本里的链接替换成蓝色可点击的 <a>
+    function xmwppLinkifyTextNode(textNode) {
+        const text = textNode.nodeValue;
+        XMWPP_URL_RE.lastIndex = 0;
+        if (!XMWPP_URL_RE.test(text)) return false;
+        XMWPP_URL_RE.lastIndex = 0;
+
+        const frag = document.createDocumentFragment();
+        let lastIndex = 0;
+        let matched = false;
+        let m;
+
+        while ((m = XMWPP_URL_RE.exec(text)) !== null) {
+            const raw = m[0];
+            let href = raw;
+
+            // 去掉结尾的标点 / 括号
+            const trailing = href.match(XMWPP_TRAILING_RE);
+            if (trailing) {
+                href = href.slice(0, href.length - trailing[0].length);
+            }
+            if (!href) continue;
+
+            // 至少要像个域名或带协议的地址
+            if (!/^https?:\/\//i.test(href) && !/^www\./i.test(href) &&
+                !/^(?:\d{1,3}\.){3}\d{1,3}/.test(href) && !/\.[a-zA-Z]{2,}/.test(href)) {
+                continue;
+            }
+
+            matched = true;
+
+            if (m.index > lastIndex) {
+                frag.appendChild(document.createTextNode(text.slice(lastIndex, m.index)));
+            }
+
+            const a = document.createElement('a');
+            a.className = 'xmwpp-link';
+            a.href = normalizeUrl(href);
+            a.textContent = href;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.title = a.href;
+            Object.assign(a.style, {
+                color: XMWPP_LINK_COLOR + ' !important',
+                textDecoration: 'underline !important',
+                textUnderlineOffset: '2px',
+                cursor: 'pointer !important',
+                wordBreak: 'break-all'
+            });
+            // 点击链接文本 → 跳转（阻止冒泡，避免触发卡片自身的点击逻辑）
+            a.addEventListener('click', function(ev) {
+                ev.stopPropagation();
+                if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button === 1) return;
+                ev.preventDefault();
+                window.open(this.href, '_blank', 'noopener');
+            });
+
+            frag.appendChild(a);
+            lastIndex = m.index + raw.length;
+        }
+
+        if (!matched) return false;
+        if (lastIndex < text.length) {
+            frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+        textNode.parentNode.replaceChild(frag, textNode);
+        return true;
+    }
+
+    let linkifyObserver = null;
+    let linkifyQueued = false;
+
+    function runLinkifyNow() {
+        if (!settings.autoLinkify) return 0;
+        if (document.hidden) return 0;   // 后台标签不做全页扫描
+        let count = 0;
+        const nodes = xmwppCollectTextNodes(document.body);
+        for (const node of nodes) {
+            try {
+                if (xmwppLinkifyTextNode(node)) count++;
+            } catch (e) {}
+        }
+        if (count > 0) console.log('[XMW++] 🔗 已识别并高亮 ' + count + ' 处链接');
+        return count;
+    }
+
+    function scheduleLinkify() {
+        if (!settings.autoLinkify || linkifyQueued || document.hidden) return;
+        linkifyQueued = true;
+        setTimeout(() => {
+            linkifyQueued = false;
+            if (!settings.autoLinkify) return;
+            idle(() => runLinkifyNow(), 800);
+        }, 400);
+    }
+
+    function linkifyStyle() {
+        let style = document.getElementById('xmwpp-link-style');
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'xmwpp-link-style';
+            document.head.appendChild(style);
+        }
+        style.textContent = `
+            a.xmwpp-link, a.xmwpp-link:visited {
+                color: ${XMWPP_LINK_COLOR} !important;
+                text-decoration: underline !important;
+                text-underline-offset: 2px !important;
+                cursor: pointer !important;
+                word-break: break-all !important;
+            }
+            a.xmwpp-link:hover, a.xmwpp-link:active {
+                color: #0958d9 !important;
+            }
+        `;
+    }
+
+    function removeLinkified() {
+        document.querySelectorAll('a.xmwpp-link').forEach(a => {
+            const parent = a.parentNode;
+            if (!parent) return;
+            parent.replaceChild(document.createTextNode(a.textContent), a);
+            parent.normalize();
+        });
+    }
+
+    function toggleAutoLinkify(enable) {
+        settings.autoLinkify = enable;
+        saveSettings();
+
+        if (enable) {
+            linkifyStyle();
+            const n = runLinkifyNow();
+            if (linkifyObserver) linkifyObserver.disconnect();
+            // 只有这个功能确实需要 characterData（文本变化），所以保留独立观察器，
+            // 且仅在功能开启时存在
+            linkifyObserver = new MutationObserver(() => scheduleLinkify());
+            linkifyObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+            console.log('[XMW++] 🔗 链接识别已启用，当前识别 ' + n + ' 处');
+        } else {
+            if (linkifyObserver) {
+                linkifyObserver.disconnect();
+                linkifyObserver = null;
+            }
+            removeLinkified();
+            const style = document.getElementById('xmwpp-link-style');
+            if (style) style.remove();
+            console.log('[XMW++] 🔗 链接识别已关闭');
+        }
+    }
+
+    // ============================================================
+    // 4. UI - 悬浮球
+    // ============================================================
+
+    function addFloatingBall() {
+        if (document.querySelector('.xmwpp-float-ball')) return;
+
+        const ball = document.createElement('div');
+        ball.className = 'xmwpp-float-ball';
+        ball.title = 'XMW++ 工具箱 V2.9.7';
+        ball.innerHTML = `<img src="https://world.xiaomawang.com/favicon.ico" alt="XMW++" style="width:100%;height:100%;object-fit:contain;pointer-events:none;">`;
+
+        const savedX = settings.floatPos?.x;
+        const savedY = settings.floatPos?.y;
+        const defaultX = window.innerWidth - 70;
+        const defaultY = window.innerHeight - 70;
+
+        Object.assign(ball.style, {
+            position: 'fixed',
+            left: (savedX !== null && savedX !== undefined ? savedX : defaultX) + 'px',
+            top: (savedY !== null && savedY !== undefined ? savedY : defaultY) + 'px',
+            width: '48px',
+            height: '48px',
+            borderRadius: '50%',
+            background: 'rgba(255, 255, 255, 0.95)',
+            boxShadow: '0 4px 20px rgba(0, 0, 0, 0.25), 0 0 0 2px rgba(124, 92, 255, 0.4)',
+            cursor: 'pointer',
+            zIndex: '999998',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            transition: 'transform 0.2s ease, box-shadow 0.2s ease',
+            userSelect: 'none',
+            padding: '8px',
+            boxSizing: 'border-box',
+            border: '2px solid #7c5cff',
+            overflow: 'hidden',
+            touchAction: 'none'
+        });
+
+        ball.addEventListener('mouseenter', function() {
+            pointerInside = true;
+            if (isDragging) return;
+            // 收起状态下不做放大（半个球在屏幕外，放大不好看），只重置计时
+            if (ballDocked) { scheduleBallIdle(); return; }
+            this.style.transform = 'scale(1.1)';
+            this.style.boxShadow = '0 6px 28px rgba(0, 0, 0, 0.3), 0 0 0 4px rgba(124, 92, 255, 0.5)';
+            scheduleBallIdle();
+        });
+        ball.addEventListener('mouseleave', function() {
+            pointerInside = false;
+            if (isDragging) return;
+            this.style.transform = 'scale(1)';
+            this.style.boxShadow = '0 4px 20px rgba(0, 0, 0, 0.25), 0 0 0 2px rgba(124, 92, 255, 0.4)';
+            scheduleBallIdle();
+        });
+
+        let isDragging = false;
+        let hasMoved = false;
+        let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+        const DRAG_THRESHOLD = 8;
+        const BALL_SIZE = 52; // 48 + 边框/内边距的视觉占用
+
+        function getLeft() {
+            const v = parseInt(ball.style.left, 10);
+            return isNaN(v) ? defaultX : v;
+        }
+        function getTop() {
+            const v = parseInt(ball.style.top, 10);
+            return isNaN(v) ? defaultY : v;
+        }
+        function clamp(v, max) {
+            return Math.max(0, Math.min(max, v));
+        }
+
+        // 拖拽用 transform 走合成层，left/top 只在松手时落一次：
+        // 原来每帧改 left/top 都会触发重排 + 重绘（壁纸开启时重绘区域更大，
+        // 于是「拖起来发涩、点击有延迟」）。改成 transform 后只剩合成，帧内不动布局。
+        let dragRaf = null;
+        let pendingDx = 0, pendingDy = 0;
+
+        function queueDragFrame(dx, dy) {
+            pendingDx = dx;
+            pendingDy = dy;
+            if (dragRaf !== null) return;
+            dragRaf = requestAnimationFrame(function () {
+                dragRaf = null;
+                if (!isDragging) return;
+                ball.style.transform = 'translate3d(' + pendingDx + 'px, ' + pendingDy + 'px, 0)';
+            });
+        }
+
+        // 普通点击的按下反馈：只改 transform（合成层友好），不提前建合成层
+        function pressFeedback() {
+            ball.style.transition = 'transform 0.08s ease-out';
+            ball.style.transform = 'scale(0.94)';
+        }
+
+        function beginDragVisual() {
+            ball.style.transition = 'none';
+            ball.style.willChange = 'transform';
+            ball.style.transform = 'translate3d(0px, 0px, 0)';
+        }
+
+        // 按指针真实坐标更新位置：鼠标移动、触摸移动、松手落点共用这一份逻辑，
+        // 保证「鼠标在哪球就在哪」，松手不会差最后一帧
+        function applyDragPoint(clientX, clientY) {
+            if (!isDragging) return;
+            const dx = clientX - startX;
+            const dy = clientY - startY;
+            if (!hasMoved && (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD)) {
+                hasMoved = true;
+                beginDragVisual();   // 真正开始拖动才切合成层，普通点击不再来回建/销毁
+            }
+            if (!hasMoved) return;
+            // 边界夹紧在「目标 left/top」上算，再换算成位移
+            const tx = clamp(startLeft + dx, window.innerWidth - BALL_SIZE);
+            const ty = clamp(startTop + dy, window.innerHeight - BALL_SIZE);
+            queueDragFrame(tx - startLeft, ty - startTop);
+        }
+
+        // 松手/取消时把位移落回 left/top，再清掉 transform
+        function flushDragToPosition() {
+            if (dragRaf !== null) { cancelAnimationFrame(dragRaf); dragRaf = null; }
+            if (hasMoved) {
+                // 关键：落定这一帧必须没有过渡。否则浏览器会拿「拖动时的 transform」
+                // 当过渡起点，left/top 已在终点，于是看起来球从别处飞回来
+                ball.style.transition = 'none';
+                ball.style.left = clamp(startLeft + pendingDx, window.innerWidth - BALL_SIZE) + 'px';
+                ball.style.top = clamp(startTop + pendingDy, window.innerHeight - BALL_SIZE) + 'px';
+            }
+            ball.style.transform = '';
+            ball.style.willChange = '';
+            // 等位置真正生效（两帧后）再把过渡装回去；此时当前值就是终点，
+            // 不会再补一段位移动画，hover 的缩放过渡照旧
+            requestAnimationFrame(function () {
+                requestAnimationFrame(function () {
+                    if (isDragging) return;
+                    ball.style.transition = 'transform 0.2s ease, box-shadow 0.2s ease';
+                });
+            });
+        }
+
+        function endDrag() {
+            isDragging = false;
+            flushDragToPosition();   // 过渡的恢复也在里面（延后两帧），这里不能再装
+            ball.style.cursor = 'pointer';
+            if (hasMoved) {
+                settings.floatPos = { x: getLeft(), y: getTop() };
+                if (typeof saveSettings === 'function') saveSettings();
+            }
+            scheduleBallIdle();      // 拖动结束，重新开始闲置计时
+        }
+
+        // ------- 闲置自动收起（v2.9.3） -------
+        // 一段时间没有和悬浮球交互 → 滑到更近的一侧边缘，只留 1/4（13px）在视口内；
+        // 点露出的那一小块或直接拖动 → 立刻回到原位。时长在弹窗「界面UI」里改。
+        const BALL_PEEK = 13;                    // 收起后仍露出的宽度 ≈ 1/4
+        const BALL_TITLE = 'XMW++ 工具箱 V2.9.7';
+        const BALL_BASE_TRANSITION = 'transform 0.2s ease, box-shadow 0.2s ease';
+        const BALL_DOCK_TRANSITION = 'left 0.34s cubic-bezier(0.4,0,0.2,1), opacity 0.3s ease';
+        const BALL_DOCK_OPACITY = '0.5';          // 休眠（收起）时的不透明度：50%
+        const BALL_DEFAULT_SHADOW = '0 4px 20px rgba(0, 0, 0, 0.25), 0 0 0 2px rgba(124, 92, 255, 0.4)';
+
+        let ballDocked = false;
+        let dockedSide = 'right';
+        let baseLeft = null, baseTop = null;
+        let idleTimer = null;
+        let pointerInside = false;
+        let pressFromDock = false;
+
+        function autoHideDelay() {
+            const sec = Number(settings.autoHideSec);
+            return (isFinite(sec) && sec > 0) ? sec : 0;
+        }
+        function isPopupOpen() {
+            return !!document.querySelector('.xmwpp-toolkit-popup');
+        }
+        function clearIdleTimer() {
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        }
+        function scheduleBallIdle() {
+            clearIdleTimer();
+            if (!autoHideDelay()) return;             // 没开自动收起
+            if (isDragging || pointerInside) return;  // 正在操作，等结束再计时
+            idleTimer = setTimeout(onIdleTick, autoHideDelay() * 1000);
+        }
+        function onIdleTick() {
+            idleTimer = null;
+            if (isDragging || pointerInside) return;
+            if (isPopupOpen()) {                      // 弹窗还开着就别收，关掉再收
+                idleTimer = setTimeout(onIdleTick, 800);
+                return;
+            }
+            dockBall();
+        }
+        // 右侧贴边以 clientWidth 为准（不含滚动条），否则露出的那一小块会被滚动条盖住
+        function dockViewportWidth() {
+            return document.documentElement.clientWidth || window.innerWidth;
+        }
+        function dockTargetLeft() {
+            // 右侧：露出的宽度 = 视口宽度 - left，所以直接取 vw - PEEK；
+            // 左侧：左边缘在 -x 时露出 (球宽 - x)，所以取 -(球宽 - PEEK)。
+            // 球宽用实际 offsetWidth（48），BALL_SIZE(52) 只是拖拽夹紧用的视觉值
+            const bw = ball.offsetWidth || 48;
+            return dockedSide === 'right'
+                ? (dockViewportWidth() - BALL_PEEK)
+                : (-(bw - BALL_PEEK));
+        }
+        function dockBall() {
+            if (ballDocked || isDragging || pointerInside) return;
+            if (!dockViewportWidth() || !ball.isConnected) return;
+            baseLeft = getLeft();
+            baseTop = getTop();
+            // 谁近往谁那边收（球默认在右下角，就是收进右端）
+            dockedSide = (baseLeft + BALL_SIZE / 2) >= (dockViewportWidth() / 2) ? 'right' : 'left';
+            ballDocked = true;
+            ball.classList.add('xmwpp-ball-docked');
+            ball.title = '';
+            ball.style.transform = '';
+            ball.style.boxShadow = BALL_DEFAULT_SHADOW;
+            ball.style.transition = BALL_DOCK_TRANSITION;
+            ball.style.opacity = BALL_DOCK_OPACITY;   // 休眠时半透明
+            ball.style.left = dockTargetLeft() + 'px';
+            ball.style.top = baseTop + 'px';
+        }
+        function undockBall(instant) {
+            if (!ballDocked) return;
+            ballDocked = false;
+            ball.classList.remove('xmwpp-ball-docked');
+            ball.title = BALL_TITLE;
+            ball.style.opacity = '1';                 // 回到屏幕内立刻恢复不透明
+            const tx = clamp(baseLeft === null ? defaultX : baseLeft, window.innerWidth - BALL_SIZE);
+            const ty = clamp(baseTop === null ? defaultY : baseTop, window.innerHeight - BALL_SIZE);
+            if (instant) {
+                // 用「无过渡」直接落位：按下就要立刻跟手，不能先滑一段
+                ball.style.transition = 'none';
+                ball.style.left = tx + 'px';
+                ball.style.top = ty + 'px';
+                requestAnimationFrame(function () {
+                    requestAnimationFrame(function () {
+                        if (isDragging || ballDocked) return;
+                        ball.style.transition = BALL_BASE_TRANSITION;
+                    });
+                });
+            } else {
+                ball.style.transition = BALL_DOCK_TRANSITION + ', ' + BALL_BASE_TRANSITION;
+                ball.style.left = tx + 'px';
+                ball.style.top = ty + 'px';
+                setTimeout(function () {
+                    if (isDragging || ballDocked) return;
+                    ball.style.transition = BALL_BASE_TRANSITION;
+                }, 430);
+            }
+            baseLeft = null;
+            baseTop = null;
+            scheduleBallIdle();
+        }
+        // 视口变化时重新贴边（否则拉窗口后球会停在半路）
+        window.addEventListener('resize', function () {
+            if (!ballDocked) return;
+            ball.style.transition = 'none';
+            ball.style.left = dockTargetLeft() + 'px';
+            requestAnimationFrame(function () {
+                requestAnimationFrame(function () {
+                    if (!ballDocked) return;
+                    ball.style.transition = BALL_DOCK_TRANSITION;
+                });
+            });
+        });
+        // 给弹窗那边调用：开/关弹窗都算一次交互，改时长后立刻生效
+        window.__xmwppBallCtl = {
+            touch: function () {
+                clearIdleTimer();
+                if (ballDocked) undockBall(true);
+                scheduleBallIdle();
+            },
+            refresh: function () {
+                if (!autoHideDelay()) {
+                    clearIdleTimer();
+                    if (ballDocked) undockBall(true);
+                    return;
+                }
+                scheduleBallIdle();
+            },
+            state: function () { return { docked: ballDocked, delay: autoHideDelay() }; }
+        };
+
+    // ------- 鼠标 -------
+        ball.addEventListener('mousedown', function(e) {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            isDragging = true;
+            hasMoved = false;
+            pendingDx = 0;
+            pendingDy = 0;
+            pressFromDock = ballDocked;      // 收起状态下的这一下只负责「弹回来」
+            if (ballDocked) undockBall(true); // 先回到原位，后面的偏移按新位置算，保证跟手
+            startX = e.clientX;
+            startY = e.clientY;
+            startLeft = getLeft();
+            startTop = getTop();
+            this.style.cursor = 'grabbing';
+            pressFeedback();
+        });
+
+        document.addEventListener('mousemove', function(e) {
+            applyDragPoint(e.clientX, e.clientY);
+        });
+
+        document.addEventListener('mouseup', function(e) {
+            if (!isDragging) return;
+            // 落点取松手那一刻的真实坐标，不再依赖上一帧的缓存值
+            if (e && typeof e.clientX === 'number') applyDragPoint(e.clientX, e.clientY);
+            const moved = hasMoved;
+            const fromDock = pressFromDock;
+            pressFromDock = false;
+            endDrag();
+            if (!moved && !fromDock) {   // 从收起状态点回来的那一下不弹窗
+                try { showToolkitPopup(); } catch (err) { console.error('[XMW++] showToolkitPopup 出错:', err); }
+            }
+            hasMoved = false;
+        });
+
+        // ------- 触摸 -------
+        ball.addEventListener('touchstart', function(e) {
+            const touch = e.touches[0];
+            isDragging = true;
+            hasMoved = false;
+            pendingDx = 0;
+            pendingDy = 0;
+            pressFromDock = ballDocked;
+            if (ballDocked) undockBall(true);
+            startX = touch.clientX;
+            startY = touch.clientY;
+            startLeft = getLeft();
+            startTop = getTop();
+            this.style.cursor = 'grabbing';
+            pressFeedback();
+        }, { passive: true });
+
+        document.addEventListener('touchmove', function(e) {
+            if (!isDragging) return;
+            const touch = e.touches[0];
+            if (touch) applyDragPoint(touch.clientX, touch.clientY);
+            if (hasMoved && e.cancelable) e.preventDefault();
+        }, { passive: false });
+
+        document.addEventListener('touchend', function(e) {
+            if (!isDragging) return;
+            const t = e && e.changedTouches && e.changedTouches[0];
+            if (t) applyDragPoint(t.clientX, t.clientY);
+            const moved = hasMoved;
+            const fromDock = pressFromDock;
+            pressFromDock = false;
+            endDrag();
+            if (!moved && !fromDock) {
+                try { showToolkitPopup(); } catch (err) { console.error('[XMW++] showToolkitPopup 出错:', err); }
+            }
+            hasMoved = false;
+        });
+
+        document.addEventListener('touchcancel', function() {
+            if (!isDragging) return;
+            endDrag();
+            hasMoved = false;
+        });
+
+        // 阻止 click 冒泡导致的重复触发（popup 已在 mouseup/touchend 打开）
+        ball.addEventListener('click', function(e) {
+            e.stopPropagation();
+            e.preventDefault();
+        });
+
+        document.body.appendChild(ball);
+        scheduleBallIdle();      // 开机就开始算闲置时间
+        console.log('[XMW++] ✅ 悬浮球已添加');
+    }
+    // ============================================================
+    // 5. UI - Toolkit 弹窗 (三标签页版，800x560，字号已调小)
+    // ============================================================
+
+    function showToolkitPopup() {
+        // 开/关弹窗也算一次悬浮球交互（顺便暂停闲置计时，弹窗关掉后再收）
+        if (window.__xmwppBallCtl) { try { window.__xmwppBallCtl.touch(); } catch (e) {} }
+        // 记住当前标签
+        const currentTab = window.__xmwpp_currentTab || 'ui';
+
+        const existing = document.querySelector('.xmwpp-toolkit-popup');
+        if (existing) {
+            // 修 bug：原版只删 popup，遮罩会残留挡住页面
+            const overlayEl = existing.closest('.xmwpp-toolkit-popup-overlay');
+            (overlayEl || existing).remove();
+            return;
+        }
+
+        const overlay = document.createElement('div');
+        overlay.className = 'xmwpp-toolkit-popup-overlay';
+        Object.assign(overlay.style, {
+            position: 'fixed', top: '0', left: '0', width: '100%', height: '100%',
+            background: 'rgba(0,0,0,0.5)', zIndex: '999999',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            contain: 'layout paint style'
+        });
+        overlay.addEventListener('click', (e) => {
+            if (e.target === overlay) overlay.remove();
+        });
+
+        const popup = document.createElement('div');
+        popup.className = 'xmwpp-toolkit-popup';
+        Object.assign(popup.style, {
+            background: '#ffffff', borderRadius: '20px',
+            width: '800px', height: '560px',
+            maxWidth: '90vw', maxHeight: '90vh',
+            boxShadow: '0 16px 40px rgba(0,0,0,0.28)', position: 'relative',
+            display: 'flex', flexDirection: 'column',
+            overflow: 'hidden'
+        });
+
+        const currentZoom = getSavedZoom();
+        const state = {
+            userId: settings.showUserId,
+            dark: settings.darkMode,
+            glass: settings.glassMode,
+            deepDark: settings.deepDark && settings.darkMode,   // 依赖深色模式，深色关了就显示关闭
+            sign: settings.autoSign,
+            claimRewards: settings.autoClaimRewards,
+            rgb: settings.rgbMode,
+            wallpaper: settings.customWallpaper,
+            font: settings.customFont || '',
+            // data URL（本地图片）绝不放进弹窗 HTML：几百 KB 的文本会让每次开弹窗都卡一下
+            wallpaperUrl: (settings.wallpaperUrl && settings.wallpaperUrl.indexOf('data:') !== 0)
+                ? settings.wallpaperUrl : '',
+            wallpaperLocal: !!(settings.wallpaperUrl && settings.wallpaperUrl.indexOf('data:') === 0),
+            linkify: settings.autoLinkify,
+            reload404: settings.autoReload404
+        };
+        const fontExpanded = !!state.font;
+        const ahSec = Number(settings.autoHideSec) || 0;
+        const ahOtions = [[0, '关闭'], [2, '2 秒'], [3, '3 秒'], [5, '5 秒'], [8, '8 秒'], [10, '10 秒'], [15, '15 秒'], [30, '30 秒'], [60, '1 分钟'], [180, '3 分钟']];
+        const ahOpts = ahOtions.map(function (p) {
+            return '<option value="' + p[0] + '"' + (ahSec === p[0] ? ' selected' : '') + '>' + p[1] + '</option>';
+        }).join('');
+
+        popup.innerHTML = `
+            <!-- 顶部标题 -->
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:16px 24px 12px;border-bottom:1px solid #f0f0f0;flex-shrink:0;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                    <img src="https://world.xiaomawang.com/favicon.ico" style="width:26px;height:26px;border-radius:7px;">
+                    <span style="font-size:17px;font-weight:700;color:#7c5cff;">XMW++ Toolkit V2.9.7</span>
+                </div>
+                <button id="xmwpp-close-popup" style="background:none;border:none;font-size:24px;cursor:pointer;color:#999;padding:0 6px;line-height:1;">✕</button>
+            </div>
+
+            <!-- 标签栏 -->
+            <div style="display:flex;border-bottom:1px solid #f0f0f0;background:#fafafa;flex-shrink:0;">
+                <button class="xmwpp-tab" data-tab="ui" style="
+                    flex:1;padding:11px 0;background:none;border:none;
+                    font-size:14px;font-weight:600;cursor:pointer;
+                    color:${currentTab === 'ui' ? '#7c5cff' : '#888'};
+                    border-bottom:3px solid ${currentTab === 'ui' ? '#7c5cff' : 'transparent'};
+                    transition:all 0.2s;
+                ">界面UI</button>
+                <button class="xmwpp-tab" data-tab="settings" style="
+                    flex:1;padding:11px 0;background:none;border:none;
+                    font-size:14px;font-weight:600;cursor:pointer;
+                    color:${currentTab === 'settings' ? '#7c5cff' : '#888'};
+                    border-bottom:3px solid ${currentTab === 'settings' ? '#7c5cff' : 'transparent'};
+                    transition:all 0.2s;
+                ">功能设置</button>
+                <button class="xmwpp-tab" data-tab="about" style="
+                    flex:1;padding:11px 0;background:none;border:none;
+                    font-size:14px;font-weight:600;cursor:pointer;
+                    color:${currentTab === 'about' ? '#7c5cff' : '#888'};
+                    border-bottom:3px solid ${currentTab === 'about' ? '#7c5cff' : 'transparent'};
+                    transition:all 0.2s;
+                ">关于</button>
+            </div>
+
+            <!-- 内容区 -->
+            <div style="flex:1;overflow-y:auto;padding:18px 24px;">
+
+                <!-- ===== 界面UI 标签页 ===== -->
+                <div class="xmwpp-tab-content" data-content="ui" style="display:${currentTab === 'ui' ? 'block' : 'none'};">
+                    <!-- 深色模式 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">深色模式</span>
+                            <span style="font-size:11.5px;color:${state.dark ? '#22c55e' : '#999'};">状态: ${state.dark ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <button id="xmwpp-toggle-dark" style="background:${state.dark ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.dark ? '关闭' : '启用'}</button>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 深色增强 -->
+                    <div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <span style="font-weight:500;color:#333;font-size:13.5px;">深色增强</span>
+                                <span style="font-size:11.5px;color:${state.deepDark ? '#22c55e' : '#999'};">状态: ${state.deepDark ? '已启用' : '已关闭'}</span>
+                            </div>
+                            <button id="xmwpp-toggle-deepdark" style="background:${state.deepDark ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.deepDark ? '关闭' : '启用'}</button>
+                        </div>
+                        <div style="font-size:11.5px;color:#999;padding-bottom:9px;">逐元素按亮度判定浅底/深字/描边（原版做法，覆盖更彻底）；会遍历全页，属「性能换观感」，默认关闭，开启会自动打开深色模式</div>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 液态玻璃 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">液态玻璃</span>
+                            <span style="font-size:11.5px;color:${state.glass ? '#22c55e' : '#999'};">状态: ${state.glass ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <button id="xmwpp-toggle-glass" style="background:${state.glass ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.glass ? '关闭' : '启用'}</button>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- RGB模式 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">RGB模式</span>
+                            <span style="font-size:11.5px;color:${state.rgb ? '#22c55e' : '#999'};">状态: ${state.rgb ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <button id="xmwpp-toggle-rgb" style="background:${state.rgb ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.rgb ? '关闭' : '启用'}</button>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 自定义壁纸 -->
+                    <div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <span style="font-weight:500;color:#333;font-size:13.5px;">自定义网页壁纸</span>
+                                <span style="font-size:11.5px;color:${state.wallpaper ? '#22c55e' : '#999'};">状态: ${state.wallpaper ? '已启用' : '未启用'}</span>
+                            </div>
+                            <button id="xmwpp-toggle-wallpaper" style="background:${state.wallpaper ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.wallpaper ? '关闭' : '启用'}</button>
+                        </div>
+                        <div id="xmwpp-wallpaper-options" style="display:${state.wallpaper ? 'block' : 'none'};margin-top:8px;padding:12px 14px;background:#f5f5f5;border-radius:12px;border:1px solid #eee;">
+                            <div style="margin-bottom:10px;">
+                                <input type="file" id="xmwpp-wallpaper-file" accept="image/*" style="width:100%;padding:6px;border:1px solid #ddd;border-radius:8px;font-size:12.5px;background:#fff;color:#333;">
+                            </div>
+                            <div style="margin-bottom:10px;">
+                                <input type="text" id="xmwpp-wallpaper-url" value="${state.wallpaperUrl}" placeholder="#1a1a2e 或 图片URL" style="width:100%;padding:7px 10px;border:1px solid #ddd;border-radius:8px;font-size:12.5px;background:#fff;color:#222;box-sizing:border-box;">
+                            </div>
+                            <div style="display:flex;gap:8px;">
+                                <button id="xmwpp-wallpaper-apply" style="background:#7c5cff;color:#fff;border:none;padding:7px 18px;border-radius:8px;font-size:12.5px;cursor:pointer;font-weight:500;">确定</button>
+                                <button id="xmwpp-wallpaper-reset" style="background:#ef4444;color:#fff;border:none;padding:7px 18px;border-radius:8px;font-size:12.5px;cursor:pointer;font-weight:500;">恢复默认</button>
+                            </div>
+                            <div id="xmwpp-wallpaper-status" style="margin-top:8px;font-size:11.5px;color:#888;min-height:18px;">${state.wallpaperLocal ? '✅ 当前为本地图片壁纸（已压缩存储）' : ''}</div>
+                        </div>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 用户ID显示 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">用户信息显示</span>
+                            <span style="font-size:11.5px;color:${state.userId ? '#22c55e' : '#999'};">状态: ${state.userId ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <button id="xmwpp-toggle-userid" style="background:${state.userId ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.userId ? '关闭' : '启用'}</button>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 全局字体 -->
+                    <div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <span style="font-weight:500;color:#333;font-size:13.5px;">全局字体</span>
+                                <span style="font-size:11.5px;color:${state.font ? '#22c55e' : '#999'};">状态: ${state.font ? '已启用' : '未启用'}</span>
+                            </div>
+                            <button id="xmwpp-toggle-font" style="background:${state.font ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.font ? '关闭' : '启用'}</button>
+                        </div>
+                        <div id="xmwpp-font-options" style="display:${fontExpanded ? 'block' : 'none'};margin-top:8px;padding:11px 13px;background:#f5f5f5;border-radius:12px;border:1px solid #eee;">
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <input type="text" id="xmwpp-font-input" value="${state.font}" placeholder="如 'Inter'" style="flex:1;min-width:140px;padding:7px 10px;border:1px solid #ddd;border-radius:8px;font-size:12.5px;background:#fff;color:#333;">
+                                <button id="xmwpp-font-apply" style="background:#7c5cff;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:12.5px;cursor:pointer;font-weight:500;">应用</button>
+                                <button id="xmwpp-font-reset" style="background:#888;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:12.5px;cursor:pointer;font-weight:500;">恢复</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 网页缩放 -->
+                    <div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <span style="font-weight:500;color:#333;font-size:13.5px;">网页缩放</span>
+                                <span style="font-size:11.5px;color:#999;" id="zoomLevelDisplay">${currentZoom}%</span>
+                            </div>
+                            <div style="display:flex;gap:6px;align-items:center;">
+                                <button id="zoomOutBtn" style="background:#f0f0f0;border:1px solid #ddd;border-radius:8px;width:30px;height:30px;font-size:16px;cursor:pointer;font-weight:700;color:#333;display:flex;align-items:center;justify-content:center;">−</button>
+                                <span id="zoomValueDisplay" style="font-size:13px;font-weight:600;color:#333;min-width:48px;text-align:center;">${currentZoom}%</span>
+                                <button id="zoomInBtn" style="background:#f0f0f0;border:1px solid #ddd;border-radius:8px;width:30px;height:30px;font-size:16px;cursor:pointer;font-weight:700;color:#333;display:flex;align-items:center;justify-content:center;">+</button>
+                                <button id="zoomResetBtn" style="background:#7c5cff;color:#fff;border:none;border-radius:8px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:500;">重置</button>
+                            </div>
+                        </div>
+                        <div style="padding:6px 0;">
+                            <input type="range" id="zoomSlider" min="30" max="200" value="${currentZoom}" style="width:100%;accent-color:#7c5cff;cursor:pointer;">
+                        </div>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 悬浮球自动收起 -->
+                    <div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <span style="font-weight:500;color:#333;font-size:13.5px;">悬浮球自动收起</span>
+                                <span id="xmwpp-autohide-state" style="font-size:11.5px;color:${ahSec > 0 ? '#22c55e' : '#999'};">状态: ${ahSec > 0 ? '已启用' : '已关闭'}</span>
+                            </div>
+                            <select id="xmwpp-autohide-select" style="padding:5px 8px;border:1px solid #ddd;border-radius:8px;font-size:12.5px;background:#fff;color:#333;cursor:pointer;min-width:92px;outline:none;">
+                                ${ahOpts}
+                            </select>
+                        </div>
+                        <div style="font-size:11.5px;color:#999;padding-bottom:9px;">闲置该时长后收进屏幕一侧、只留约四分之一；点露出的部分或拖动即回到原位</div>
+                    </div>
+                </div>
+
+                <!-- ===== 功能设置 标签页 ===== -->
+                <div class="xmwpp-tab-content" data-content="settings" style="display:${currentTab === 'settings' ? 'block' : 'none'};">
+                    <!-- 自动签到 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">自动签到</span>
+                            <span style="font-size:11.5px;color:${state.sign ? '#22c55e' : '#999'};">状态: ${state.sign ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button id="xmwpp-manual-sign" style="background:#7c5cff;color:#fff;border:none;padding:5px 15px;border-radius:22px;font-size:12px;cursor:pointer;font-weight:500;">手动签到</button>
+                            <button id="xmwpp-toggle-sign" style="background:${state.sign ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.sign ? '关闭' : '启用'}</button>
+                        </div>
+                    </div>
+                    <div style="font-size:11.5px;color:#999;padding-bottom:9px;">检测到签到按钮就自动点击</div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 自动领取奖励 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">自动领取奖励</span>
+                            <span style="font-size:11.5px;color:${state.claimRewards ? '#22c55e' : '#999'};">状态: ${state.claimRewards ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button id="xmwpp-manual-claim" style="background:#7c5cff;color:#fff;border:none;padding:5px 15px;border-radius:22px;font-size:12px;cursor:pointer;font-weight:500;">手动领取</button>
+                            <button id="xmwpp-toggle-claim" style="background:${state.claimRewards ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.claimRewards ? '关闭' : '启用'}</button>
+                        </div>
+                    </div>
+                    <div style="font-size:11.5px;color:#999;padding-bottom:9px;">自动点击任务中心中可领取的奖励</div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 自动识别链接 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">自动识别链接</span>
+                            <span style="font-size:11.5px;color:${state.linkify ? '#22c55e' : '#999'};">状态: ${state.linkify ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button id="xmwpp-manual-linkify" style="background:#7c5cff;color:#fff;border:none;padding:5px 15px;border-radius:22px;font-size:12px;cursor:pointer;font-weight:500;">立即识别</button>
+                            <button id="xmwpp-toggle-linkify" style="background:${state.linkify ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.linkify ? '关闭' : '启用'}</button>
+                        </div>
+                    </div>
+                    <div style="font-size:11.5px;color:#999;padding-bottom:9px;">识别页面文本中的网址并显示为蓝色，点击即可在新标签页打开</div>
+
+                    <hr style="border:none;border-top:1px solid #f0f0f0;margin:11px 0;">
+
+                    <!-- 404 自动刷新 -->
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;">
+                        <div style="display:flex;align-items:center;gap:12px;">
+                            <span style="font-weight:500;color:#333;font-size:13.5px;">404 自动刷新</span>
+                            <span style="font-size:11.5px;color:${state.reload404 ? '#22c55e' : '#999'};">状态: ${state.reload404 ? '已启用' : '已关闭'}</span>
+                        </div>
+                        <button id="xmwpp-toggle-reload404" style="background:${state.reload404 ? '#ccc' : '#7c5cff'};color:#fff;border:none;padding:5px 18px;border-radius:22px;font-size:12.5px;cursor:pointer;font-weight:500;">${state.reload404 ? '关闭' : '启用'}</button>
+                    </div>
+                    <div style="font-size:11.5px;color:#999;padding-bottom:9px;">停留 404 页面时自动刷新（同一地址最多 2 次）；关闭后仍遮挡 404 闪现，但不再自动刷新，只给一个「重新加载」按钮</div>
+                </div>
+
+                <!-- ===== 关于 标签页 ===== -->
+                <div class="xmwpp-tab-content" data-content="about" style="display:${currentTab === 'about' ? 'block' : 'none'};">
+                    <div style="text-align:center;padding:22px 0;">
+                        <img src="https://world.xiaomawang.com/favicon.ico" style="width:64px;height:64px;border-radius:18px;margin-bottom:14px;">
+                        <div style="font-size:19px;font-weight:700;color:#0f172a;margin-bottom:5px;">XMW++</div>
+                        <div style="font-size:13px;color:#888;margin-bottom:24px;">小码王社区 · 多功能工具箱（优化版）</div>
+                        <div style="font-size:13px;color:#555;line-height:2;text-align:left;max-width:320px;margin:0 auto;">
+                            <div style="display:flex;justify-content:space-between;"><span style="color:#999;">版本</span><span style="font-weight:500;">v2.9.7</span></div>
+                            <div style="display:flex;justify-content:space-between;"><span style="color:#999;">作者</span><span style="font-weight:500;">Toushou</span></div>
+                            <div style="display:flex;justify-content:space-between;"><span style="color:#999;">许可</span><span style="font-weight:500;">MIT</span></div>
+                        </div>
+                        <div style="margin-top:24px;font-size:12.5px;color:#aaa;">
+                            <a href="https://github.com/Toushou-114514/XMWPP" target="_blank" style="color:#7c5cff;text-decoration:none;">GitHub 仓库 →</a>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        `;
+
+        overlay.appendChild(popup);
+        document.body.appendChild(overlay);
+
+        // ============================================================
+        // 标签页切换
+        // ============================================================
+
+        const tabs = popup.querySelectorAll('.xmwpp-tab');
+        const contents = popup.querySelectorAll('.xmwpp-tab-content');
+
+        tabs.forEach(tab => {
+            tab.addEventListener('click', function() {
+                const target = this.dataset.tab;
+                window.__xmwpp_currentTab = target;
+
+                tabs.forEach(t => {
+                    if (t.dataset.tab === target) {
+                        t.style.color = '#7c5cff';
+                        t.style.borderBottomColor = '#7c5cff';
+                    } else {
+                        t.style.color = '#888';
+                        t.style.borderBottomColor = 'transparent';
+                    }
+                });
+                contents.forEach(c => {
+                    c.style.display = c.dataset.content === target ? 'block' : 'none';
+                });
+            });
+        });
+
+        // ============================================================
+        // 事件绑定
+        // ============================================================
+
+        // 关闭
+        popup.querySelector('#xmwpp-close-popup').addEventListener('click', () => overlay.remove());
+
+        // 悬浮球自动收起时长
+        const autohideSelect = popup.querySelector('#xmwpp-autohide-select');
+        if (autohideSelect) {
+            autohideSelect.addEventListener('change', function () {
+                settings.autoHideSec = Number(this.value) || 0;
+                saveSettings();
+                const st = popup.querySelector('#xmwpp-autohide-state');
+                if (st) {
+                    st.textContent = '状态: ' + (settings.autoHideSec > 0 ? '已启用' : '已关闭');
+                    st.style.color = settings.autoHideSec > 0 ? '#22c55e' : '#999';
+                }
+                if (window.__xmwppBallCtl) window.__xmwppBallCtl.refresh();
+            });
+        }
+
+        // 用户ID
+        popup.querySelector('#xmwpp-toggle-userid').addEventListener('click', function() {
+            settings.showUserId = !settings.showUserId;
+            saveSettings();
+            if (settings.showUserId) displayUserId();
+            else removeUserId();
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 深色模式
+        popup.querySelector('#xmwpp-toggle-dark').addEventListener('click', function() {
+            settings.darkMode = !settings.darkMode;
+            if (!settings.darkMode && settings.deepDark) settings.deepDark = false;   // 深色增强依赖深色模式
+            saveSettings();
+            toggleDarkMode(settings.darkMode);
+            toggleDeepDark(settings.deepDark);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 深色增强（逐元素判定；打开时顺带把深色模式打开，否则没有可映射的样式）
+        popup.querySelector('#xmwpp-toggle-deepdark').addEventListener('click', function () {
+            settings.deepDark = !settings.deepDark;
+            if (settings.deepDark && !settings.darkMode) settings.darkMode = true;
+            saveSettings();
+            toggleDarkMode(settings.darkMode);
+            toggleDeepDark(settings.deepDark);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 液态玻璃
+        popup.querySelector('#xmwpp-toggle-glass').addEventListener('click', function() {
+            settings.glassMode = !settings.glassMode;
+            saveSettings();
+            toggleGlassMode(settings.glassMode);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 自动签到
+        popup.querySelector('#xmwpp-toggle-sign').addEventListener('click', function() {
+            settings.autoSign = !settings.autoSign;
+            saveSettings();
+            if (settings.autoSign) autoSign();
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 手动签到
+        popup.querySelector('#xmwpp-manual-sign').addEventListener('click', function() {
+            const result = doSign();
+            const original = this.textContent;
+            this.textContent = result ? '✅ 已签到' : '❌ 失败';
+            this.style.background = result ? '#22c55e' : '#ef4444';
+            setTimeout(() => {
+                this.textContent = original;
+                this.style.background = '#7c5cff';
+            }, 2000);
+        });
+
+        // 自动领取奖励
+        const claimToggle = popup.querySelector('#xmwpp-toggle-claim');
+        const manualClaim = popup.querySelector('#xmwpp-manual-claim');
+
+        claimToggle.addEventListener('click', function() {
+            settings.autoClaimRewards = !settings.autoClaimRewards;
+            saveSettings();
+            if (settings.autoClaimRewards) autoClaimRewards();
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        manualClaim.addEventListener('click', function() {
+            const result = autoClaimRewards();
+            const original = this.textContent;
+            this.textContent = result ? '✅ 已领取' : '无奖励';
+            this.style.background = result ? '#22c55e' : '#ef4444';
+            setTimeout(() => {
+                this.textContent = original;
+                this.style.background = '#7c5cff';
+            }, 2000);
+        });
+
+        // 自动识别链接
+        popup.querySelector('#xmwpp-toggle-linkify').addEventListener('click', function() {
+            toggleAutoLinkify(!settings.autoLinkify);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        popup.querySelector('#xmwpp-manual-linkify').addEventListener('click', function() {
+            if (!settings.autoLinkify) toggleAutoLinkify(true);
+            const count = runLinkifyNow();
+            const original = this.textContent;
+            this.textContent = count > 0 ? '✅ ' + count + ' 处' : '未发现';
+            this.style.background = count > 0 ? '#22c55e' : '#ef4444';
+            setTimeout(() => {
+                this.textContent = original;
+                this.style.background = '#7c5cff';
+            }, 2000);
+        });
+
+        // 404 自动刷新
+        popup.querySelector('#xmwpp-toggle-reload404').addEventListener('click', function () {
+            settings.autoReload404 = !settings.autoReload404;
+            saveSettings();
+            const tip = document.getElementById('xmwpp-404-retry-tip');
+            if (settings.autoReload404 && tip) tip.remove();
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // RGB
+        popup.querySelector('#xmwpp-toggle-rgb').addEventListener('click', function() {
+            settings.rgbMode = !settings.rgbMode;
+            saveSettings();
+            toggleRgbMode(settings.rgbMode);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        // 壁纸
+        const wallpaperToggle = popup.querySelector('#xmwpp-toggle-wallpaper');
+        const wallpaperUrlInput = popup.querySelector('#xmwpp-wallpaper-url');
+        const wallpaperFileInput = popup.querySelector('#xmwpp-wallpaper-file');
+        const wallpaperStatus = popup.querySelector('#xmwpp-wallpaper-status');
+        const wallpaperApply = popup.querySelector('#xmwpp-wallpaper-apply');
+        const wallpaperReset = popup.querySelector('#xmwpp-wallpaper-reset');
+
+        wallpaperToggle.addEventListener('click', function() {
+            settings.customWallpaper = !settings.customWallpaper;
+            saveSettings();
+            toggleCustomWallpaper(settings.customWallpaper);
+            overlay.remove();
+            showToolkitPopup();
+        });
+
+        wallpaperFileInput.addEventListener('change', function () {
+            const file = this.files[0];
+            if (!file) return;
+            pendingWallpaper = '';
+            wallpaperStatus.style.color = '#888';
+            wallpaperStatus.textContent = '⏳ 正在压缩图片…（大图会等比缩到最长边 ' + XMWPP_WALLPAPER_MAX_SIDE + 'px）';
+            wallpaperApply.disabled = true;          // 压缩没完成前先禁用「确定」，避免点了报「请输入URL」
+            wallpaperApply.style.opacity = '0.6';
+            compressImageFile(file).then(function (res) {
+                pendingWallpaper = res.dataUrl;      // 内容只留在内存里，不进文本框、不进 HTML
+                wallpaperApply.disabled = false;
+                wallpaperApply.style.opacity = '1';
+                wallpaperUrlInput.value = '';
+                wallpaperUrlInput.placeholder = '已就绪：' + res.w + '×' + res.h + ' · '
+                    + Math.round(res.bytes / 1024) + 'KB（点「确定」生效）';
+                wallpaperStatus.textContent = '✅ 图片已压缩就绪（约 ' + Math.round(res.bytes / 1024) + 'KB）';
+                wallpaperStatus.style.color = '#22c55e';
+            }).catch(function (err) {
+                pendingWallpaper = '';
+                wallpaperApply.disabled = false;
+                wallpaperApply.style.opacity = '1';
+                wallpaperStatus.textContent = '❌ ' + (err && err.message ? err.message : '图片处理失败');
+                wallpaperStatus.style.color = '#ef4444';
+            });
+        });
+
+        // 手输 URL / 纯色时丢掉之前选好的本地图片，避免「文件盖掉用户刚输入的内容」
+        wallpaperUrlInput.addEventListener('input', function () {
+            if (pendingWallpaper) {
+                pendingWallpaper = '';
+                wallpaperUrlInput.placeholder = '#1a1a2e 或 图片URL';
+            }
+        });
+
+        wallpaperApply.addEventListener('click', function() {
+            // 优先用「选图后压缩好的内容」，其次是手输的 URL / 纯色
+            const url = (pendingWallpaper || wallpaperUrlInput.value || '').trim();
+            if (!url) {
+                wallpaperStatus.textContent = '⚠️ 请输入URL或纯色值，或先选一张图片';
+                wallpaperStatus.style.color = '#ef4444';
+                return;
+            }
+            settings.wallpaperUrl = url;
+            const saved = saveSettings();
+            applyWallpaper(url);
+            pendingWallpaper = '';
+            if (saved) {
+                wallpaperStatus.textContent = '✅ 已应用 (cover)';
+                wallpaperStatus.style.color = '#22c55e';
+            } else {
+                wallpaperStatus.textContent = '⚠️ 已应用，但本地存储写满（壁纸没能记住，刷新后会丢）';
+                wallpaperStatus.style.color = '#f59e0b';
+            }
+        });
+
+        wallpaperReset.addEventListener('click', function() {
+            restoreDefaultWallpaper();
+            pendingWallpaper = '';
+            wallpaperUrlInput.value = '';
+            wallpaperUrlInput.placeholder = '#1a1a2e 或 图片URL';
+            wallpaperFileInput.value = '';
+            wallpaperStatus.textContent = '✅ 已恢复默认';
+            wallpaperStatus.style.color = '#888';
+        });
+
+        // 字体
+        const fontToggle = popup.querySelector('#xmwpp-toggle-font');
+        const fontOptions = popup.querySelector('#xmwpp-font-options');
+        const fontInput = popup.querySelector('#xmwpp-font-input');
+        const fontApply = popup.querySelector('#xmwpp-font-apply');
+        const fontReset = popup.querySelector('#xmwpp-font-reset');
+
+        if (state.font) fontOptions.style.display = 'block';
+
+        fontToggle.addEventListener('click', function() {
+            const now = fontOptions.style.display === 'block';
+            if (now) {
+                fontOptions.style.display = 'none';
+                toggleCustomFont('');
+                this.textContent = '启用';
+                this.style.background = '#7c5cff';
+            } else {
+                fontOptions.style.display = 'block';
+                this.textContent = '关闭';
+                this.style.background = '#ccc';
+                if (settings.customFont) {
+                    toggleCustomFont(settings.customFont);
+                    fontInput.value = settings.customFont;
+                }
+            }
+        });
+
+        fontApply.addEventListener('click', function() {
+            const font = fontInput.value.trim();
+            if (font) {
+                toggleCustomFont(font);
+                fontToggle.textContent = '关闭';
+                fontToggle.style.background = '#ccc';
+                alert('✅ 字体已强制应用: ' + font);
+            } else {
+                alert('⚠️ 请输入字体名称');
+            }
+        });
+
+        fontReset.addEventListener('click', function() {
+            toggleCustomFont('');
+            fontInput.value = '';
+            fontOptions.style.display = 'none';
+            fontToggle.textContent = '启用';
+            fontToggle.style.background = '#7c5cff';
+            alert('✅ 已恢复默认字体');
+        });
+
+        // 网页缩放
+        const zoomSlider = popup.querySelector('#zoomSlider');
+        const zoomValueDisplay = popup.querySelector('#zoomValueDisplay');
+        const zoomLevelDisplay = popup.querySelector('#zoomLevelDisplay');
+        const zoomInBtn = popup.querySelector('#zoomInBtn');
+        const zoomOutBtn = popup.querySelector('#zoomOutBtn');
+        const zoomResetBtn = popup.querySelector('#zoomResetBtn');
+
+        function setZoom(value) {
+            const val = Math.min(200, Math.max(30, value));
+            appliedZoom = val;
+            applyZoomToPage(val);
+            zoomValueDisplay.textContent = val + '%';
+            zoomLevelDisplay.textContent = val + '%';
+            zoomSlider.value = val;
+            try {
+                localStorage.setItem('xmwpp_zoom_level', val);
+            } catch(e) {}
+        }
+
+        zoomSlider.addEventListener('input', function() {
+            setZoom(parseInt(this.value));
+        });
+
+        zoomInBtn.addEventListener('click', function() {
+            const current = parseInt(zoomValueDisplay.textContent) || 100;
+            setZoom(Math.min(200, current + 10));
+        });
+
+        zoomOutBtn.addEventListener('click', function() {
+            const current = parseInt(zoomValueDisplay.textContent) || 100;
+            setZoom(Math.max(30, current - 10));
+        });
+
+        zoomResetBtn.addEventListener('click', function() {
+            setZoom(100);
+        });
+    }
+
+    // ============================================================
+    // 6. 初始化 / 路由同步
+    // ============================================================
+
+    function syncAfterRoute() {
+        initZoom();
+        addFloatingBall();
+        displayUserId();
+        // 站点内容异步渲染，补两次；displayUserId 已做了幂等短路，成本很低
+        setTimeout(displayUserId, 800);
+        setTimeout(displayUserId, 2000);
+
+        toggleDarkMode(settings.darkMode);
+        ensureRgbMode();
+        toggleGlassMode(settings.glassMode);
+        ensureFont();
+
+        if (settings.customWallpaper && settings.wallpaperUrl) scheduleWallpaperRefresh();
+
+        if (settings.autoSign) {
+            setTimeout(autoSign, 1500);
+            setTimeout(autoSign, 4000);
+        }
+        if (settings.autoClaimRewards) {
+            setTimeout(autoClaimRewards, 2000);
+            setTimeout(autoClaimRewards, 5000);
+        }
+        if (settings.autoLinkify) {
+            setTimeout(() => {
+                linkifyStyle();
+                scheduleLinkify();
+            }, 900);
+        }
+    }
+
+    function init() {
+        if (!document.body) {
+            setTimeout(init, 400);
+            return;
+        }
+
+        initZoom();
+        startRemovingSiteElements();
+        installHistoryHooks();       // 先装路由钩子，导航一开始就能遮挡 404
+        onDomChange(routeHook);      // 兜底：URL 变化检测
+        watch404Page();
+        onDomChange(glassDomHook);   // 液态玻璃的增量扫描复用共享观察器
+        onDomChange(dmDomHook);      // 深色增强的新增节点补色（未开启时钩子直接 return）
+        startDomObserver();          // 所有钩子注册完再开始监听
+
+        // 悬浮球：立即上，再补一次（站点可能把 body 内容重建）
+        addFloatingBall();
+        setTimeout(addFloatingBall, 1500);
+
+        displayUserId();
+        toggleDarkMode(settings.darkMode);
+        toggleDeepDark(settings.deepDark);    // 内部会再校验 darkMode
+        ensureRgbMode();
+        toggleGlassMode(settings.glassMode);
+
+        if (settings.customFont) ensureFont();
+
+        if (settings.customWallpaper && settings.wallpaperUrl) {
+            applyWallpaper(settings.wallpaperUrl);
+        }
+
+        if (settings.autoSign) {
+            setTimeout(autoSign, 2000);
+            setTimeout(autoSign, 5000);
+        }
+        if (settings.autoClaimRewards) {
+            setTimeout(autoClaimRewards, 3000);
+            setTimeout(autoClaimRewards, 6000);
+        }
+        if (settings.autoLinkify) {
+            setTimeout(() => toggleAutoLinkify(true), 1200);
+        }
+
+        // 切回前台：rAF 已自动恢复；再补一次壁纸 / 链接识别
+        document.addEventListener('visibilitychange', function () {
+            if (document.hidden) return;
+            ensureRgbMode();
+            if (settings.customWallpaper && settings.wallpaperUrl) scheduleWallpaperRefresh();
+            if (settings.autoLinkify) scheduleLinkify();
+        });
+
+        console.log('[XMW++] 已加载 v2.9.7（优化版）');
+        console.log('[XMW++] 仓库: https://github.com/Toushou-114514/XMWPP');
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+})();
+//（注：内容由AI生成）
